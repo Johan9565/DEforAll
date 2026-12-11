@@ -1,3 +1,9 @@
+/**
+ * @internal
+ * Legacy per-page splitting helpers from the independent-pages prototype.
+ * The current editor paginates with `extensions/paginationEngine.ts` and no
+ * longer imports this module; it stays as a reference implementation.
+ */
 import {
   Editor,
   generateHTML,

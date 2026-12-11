@@ -4,13 +4,16 @@ import {
   type Extensions,
   type JSONContent,
 } from '@tiptap/core';
+import { DOMSerializer } from '@tiptap/pm/model';
 import { Toolbar } from './Toolbar';
 import { EditorContextMenu } from './EditorContextMenu';
 import { createDocumentExtensions } from './extensions';
 import { PagePagination } from './extensions/PagePagination';
-import { measurePageMetrics, resolvePageMetrics, type PageMetrics } from './extensions/pageMetrics';
+import { mergePaginationTablesInJSON } from './extensions/tablePagination';
+import { measurePageMetrics, resolvePageMetrics, DEFAULT_PAGE_GAP_PX, type PageMetrics } from './extensions/pageMetrics';
 import { syncVirtualSheets } from './extensions/virtualPageLayout';
 import { Ruler } from './Ruler';
+import { HeaderFooterInlineEditor } from './utils/headerFooterInlineEditor';
 import {
   findTextMatches,
   replaceAllTextMatches,
@@ -35,7 +38,15 @@ import { EMPTY_DOC } from './types';
 import './styles/document.css';
 import './styles/toolbar.css';
 import './styles/image-widget.css';
-import { optimizeImage } from './utils/imageOptimizer';
+import {
+  fileAltName,
+  insertPreparedImages,
+  prepareImage,
+  prepareImageSource,
+  type ImageInsertLimits,
+  type PreparedImage,
+} from './utils/imageInsert';
+import { openLinkModal } from './utils/linkModal';
 
 export type {
   DocumentContent,
@@ -81,6 +92,8 @@ export interface DocumentEditorOptions {
   extensions?: Extensions;
   onUpdate?: (data: DocumentEditorUpdatePayload) => void;
   onPaginated?: (result: PaginationResult) => void;
+  /** Emitted when pagination does not converge within the pass limit. */
+  onLayoutWarning?: (info: { passes: number; pageCount: number }) => void;
 }
 
 /**
@@ -99,6 +112,7 @@ export class DocumentEditor {
   private toolbar: Toolbar | null = null;
   private contextMenu: EditorContextMenu | null = null;
   private ruler: Ruler | null = null;
+  private headerFooterEditor: HeaderFooterInlineEditor | null = null;
   private restrictions: DocumentRestrictions;
   private pageConfigs: Map<number, PageConfig> = new Map();
   private headerFooterConfig: HeaderFooterConfig;
@@ -158,7 +172,7 @@ export class DocumentEditor {
     };
     this.onUpdate = options.onUpdate;
     this.onPaginated = options.onPaginated;
-    this.metrics = measurePageMetrics(this.pageSize, 24, this.orientation, this.margins);
+    this.metrics = measurePageMetrics(this.pageSize, DEFAULT_PAGE_GAP_PX, this.orientation, this.margins);
 
     if (options.pageConfigs) {
       Object.entries(options.pageConfigs).forEach(([k, v]) => {
@@ -200,26 +214,27 @@ export class DocumentEditor {
       ...(options.extensions ?? []),
     ];
 
-    if (this.paginationEnabled) {
-      extensions.push(
-        PagePagination.configure({
-          pageSize: this.pageSize,
-          orientation: this.orientation,
-          margins: this.margins,
-          gapPx: 24,
-          getPageConfig: (idx) => this.pageConfigs.get(idx),
-          getHeaderFooter: () => this.headerFooterConfig,
-          onPaginated: (result) => {
-            this.pageCount = result.pageCount;
-            this.workspaceElement.dataset.pageCount = String(result.pageCount);
-            this.toolbar?.setPageCount(result.pageCount);
-            this.ruler?.update();
-            this.onPaginated?.(result);
-            this.emitUpdate();
-          },
-        }),
-      );
-    }
+    extensions.push(
+      PagePagination.configure({
+        enabled: this.paginationEnabled,
+        pageSize: this.pageSize,
+        orientation: this.orientation,
+        margins: this.margins,
+        gapPx: DEFAULT_PAGE_GAP_PX,
+        getPageConfig: (idx) => this.pageConfigs.get(idx),
+        getHeaderFooter: () => this.headerFooterConfig,
+        onLayoutWarning: (info) => options.onLayoutWarning?.(info),
+        onPaginated: (result) => {
+          this.pageCount = result.pageCount;
+          this.workspaceElement.dataset.pageCount = String(result.pageCount);
+          this.toolbar?.setPageCount(result.pageCount);
+          this.ruler?.update();
+          this.onPaginated?.(result);
+          // Pagination is presentational: page-count changes must not serialize
+          // the document or mark the consumer's form as dirty.
+        },
+      }),
+    );
 
     const initialContent = options.initialContent ?? EMPTY_DOC;
 
@@ -234,70 +249,57 @@ export class DocumentEditor {
           style: `padding: ${this.metrics.marginPx}px; min-height: ${this.metrics.pageHeightPx}px; width: ${this.metrics.pageWidthPx}px; box-sizing: border-box;`,
         },
                 handlePaste: (_view, event) => {
-          if (this.restrictions.allowImages === false) {
-            const items = event.clipboardData?.items;
-            if (items) {
-              for (let i = 0; i < items.length; i++) {
-                if (items[i].type.startsWith('image/')) {
-                  event.preventDefault();
-                  return true;
-                }
-              }
-            }
-            const html = event.clipboardData?.getData('text/html');
-            if (html && /<img\s[^>]*>/i.test(html)) {
-              event.preventDefault();
-              return true;
-            }
-          } else {
-            const items = event.clipboardData?.items;
-            if (items) {
-              for (let i = 0; i < items.length; i++) {
-                if (items[i].type.startsWith('image/')) {
-                  const file = items[i].getAsFile();
-                  if (file) {
-                    event.preventDefault();
-                    optimizeImage(file).then((opt) => {
-                      this.editor.chain().focus().setImage({ src: opt.dataUrl }).run();
-                    });
-                    return true;
-                  }
-                }
-              }
+          const items = event.clipboardData?.items;
+          if (!items) return false;
+
+          const imageFiles: File[] = [];
+          for (let i = 0; i < items.length; i += 1) {
+            if (items[i].type.startsWith('image/')) {
+              const file = items[i].getAsFile();
+              if (file) imageFiles.push(file);
             }
           }
-          return false;
+          if (imageFiles.length === 0) return false;
+
+          event.preventDefault();
+          if (this.restrictions.allowImages === false) return true;
+
+          const at = this.editor.state.selection.from;
+          void this.insertImageFiles(imageFiles, at);
+          return true;
         },
         handleDrop: (_view, event) => {
-          if (this.restrictions.allowImages === false) {
-            const files = event.dataTransfer?.files;
-            if (files && files.length > 0) {
-              for (let i = 0; i < files.length; i++) {
-                if (files[i].type.startsWith('image/')) {
-                  event.preventDefault();
-                  return true;
-                }
-              }
-            }
-          } else {
-            const files = event.dataTransfer?.files;
-            if (files && files.length > 0) {
-              for (let i = 0; i < files.length; i++) {
-                if (files[i].type.startsWith('image/')) {
-                  event.preventDefault();
-                  const file = files[i];
-                  optimizeImage(file).then((opt) => {
-                    this.editor.chain().focus().setImage({ src: opt.dataUrl }).run();
-                  });
-                  return true;
-                }
-              }
-            }
+          const files = event.dataTransfer?.files;
+          if (!files || files.length === 0) return false;
+
+          const imageFiles: File[] = [];
+          for (let i = 0; i < files.length; i += 1) {
+            if (files[i].type.startsWith('image/')) imageFiles.push(files[i]);
           }
-          return false;
+          if (imageFiles.length === 0) return false;
+
+          event.preventDefault();
+          if (this.restrictions.allowImages === false) return true;
+
+          let at = this.editor.state.selection.from;
+          const coords = this.editor.view.posAtCoords({
+            left: event.clientX,
+            top: event.clientY,
+          });
+          if (coords) at = coords.pos;
+          void this.insertImageFiles(imageFiles, at);
+          return true;
         },
       },
-      onUpdate: () => {
+      onUpdate: ({ transaction }) => {
+        // Pagination decorations only move spacer widgets, and table chunking
+        // is a layout artifact: neither may serialize/emit the document.
+        if (
+          transaction.getMeta('cdePagePagination') ||
+          transaction.getMeta('cdeTablePagination')
+        ) {
+          return;
+        }
         this.emitUpdate();
         this.syncToolbarStats();
       },
@@ -317,6 +319,8 @@ export class DocumentEditor {
         onPrint: () => this.print(),
         getRestrictions: () => this.getRestrictions(),
         setRestrictions: (restrictions) => this.setRestrictions(restrictions),
+        insertImageFiles: (files, atPos) => this.insertImageFiles(files, atPos),
+        insertImageSource: (src, alt) => this.insertImageSource(src, alt),
         pageLayout: {
           getPageSize: () => this.pageSize,
           setPageSize: (value) => this.setPageSize(value),
@@ -338,6 +342,10 @@ export class DocumentEditor {
           setPagination: (value) => this.setPagination(value),
           getHeaderFooter: () => this.getHeaderFooter(),
           setHeaderFooter: (cfg) => this.setHeaderFooter(cfg),
+          editHeaderFooter: (zone) => this.editHeaderFooter(zone),
+          closeHeaderFooterEditor: () => this.closeHeaderFooterEditor(),
+          isHeaderFooterEditing: () => this.isHeaderFooterEditing(),
+          setHeaderFooterLocked: (locked) => this.setHeaderFooterLocked(locked),
         },
         documentSearch: {
           find: (term, caseSensitive) => this.findInDocument(term, caseSensitive),
@@ -349,14 +357,34 @@ export class DocumentEditor {
       });
     }
 
+    this.headerFooterEditor = new HeaderFooterInlineEditor({
+      stage: this.stageElement,
+      workspace: this.workspaceElement,
+      getConfig: () => this.headerFooterConfig,
+      draft: (patch) => {
+        this.headerFooterConfig = { ...this.headerFooterConfig, ...patch };
+      },
+      commit: (patch) => this.setHeaderFooter(patch),
+      canEdit: () =>
+        this.editable &&
+        this.restrictions.editable !== false &&
+        this.restrictions.allowPageSettings !== false &&
+        this.paginationEnabled &&
+        this.headerFooterConfig.locked !== true,
+      onModeChange: (editing) => this.setHeaderFooterEditingMode(editing),
+      onLock: (locked) => this.setHeaderFooterLocked(locked),
+      restoreFocus: () => this.editor.commands.focus(),
+    });
+    this.syncHeaderFooterCapability();
+
     if (options.ruler ?? true) {
       this.ruler = new Ruler({
         stageElement: this.stageElement,
-        getMetrics: () => this.getPageMetrics(this.getActivePageIndex()),
+        getMetrics: () => this.getPageMetrics(this.getActivePageIndexCached()),
         getRestrictions: () => this.restrictions,
         getActivePageOffset: () => {
           const sheets = Array.from(this.stageElement.querySelectorAll<HTMLElement>('.cde-virtual-sheet'));
-          const activeIdx = this.getActivePageIndex();
+          const activeIdx = this.getActivePageIndexCached();
           const sheet = sheets[activeIdx] ?? sheets[0];
           const top = sheet ? sheet.offsetTop + 24 : 24;
           return {
@@ -385,6 +413,10 @@ export class DocumentEditor {
     window.addEventListener('beforeprint', this.handleBeforePrint);
     window.addEventListener('afterprint', this.handleAfterPrint);
     window.addEventListener('keydown', this.handleKeyDown);
+    this.editor.view.dom.addEventListener(
+      'cde:active-page-changed',
+      this.handleActivePageChanged,
+    );
   }
 
   public getEditor(): Editor | null {
@@ -395,16 +427,90 @@ export class DocumentEditor {
     return this.toolbar;
   }
 
+  /** Maximum printable box for an image on the active page. */
+  public getImageInsertLimits(): ImageInsertLimits {
+    const metrics = this.getPageMetrics(this.getActivePageIndex());
+    return {
+      maxWidth: Math.max(64, metrics.bodyWidthPx - 2),
+      maxHeight: Math.max(64, metrics.bodyHeightPx - 16),
+    };
+  }
+
+  /** Optimize, constrain and insert files at a document position. */
+  public async insertImageFiles(files: File[], atPos?: number): Promise<boolean> {
+    if (
+      files.length === 0 ||
+      this.restrictions.allowImages === false ||
+      this.editable === false ||
+      this.destroyed
+    ) {
+      return false;
+    }
+    const limits = this.getImageInsertLimits();
+    const prepared = await Promise.all(
+      files.map((file) =>
+        prepareImage(file, limits, fileAltName(file)).catch(() => null),
+      ),
+    );
+    const images = prepared.filter((image): image is PreparedImage => image !== null);
+    if (images.length === 0) return false;
+    return insertPreparedImages(this.editor, images, atPos);
+  }
+
+  /** Insert an image URL / data URI, constrained to the page body. */
+  public async insertImageSource(src: string, alt = ''): Promise<boolean> {
+    if (
+      !src ||
+      this.restrictions.allowImages === false ||
+      this.editable === false ||
+      this.destroyed
+    ) {
+      return false;
+    }
+    const image = await prepareImageSource(src, this.getImageInsertLimits(), alt);
+    return insertPreparedImages(this.editor, [image]);
+  }
+
   public getPageCount(): number {
     return this.pageCount;
   }
 
+  public getCharacterCount(): number {
+    return this.editor.getText().length;
+  }
+
+  public getWordCount(): number {
+    const text = this.editor.getText().trim();
+    return text ? text.split(/\s+/).length : 0;
+  }
+
+  public isEmpty(): boolean {
+    return this.editor.isEmpty;
+  }
+
+  public focus(position?: 'start' | 'end' | number): void {
+    if (typeof position === 'number') {
+      this.editor.commands.focus(position);
+      return;
+    }
+    this.editor.commands.focus(position ?? 'start');
+  }
+
+  public refreshPagination(): void {
+    const storage = this.editor.storage.pagePagination as
+      | { scheduleRefresh?: (() => void) | null }
+      | undefined;
+    storage?.scheduleRefresh?.();
+  }
+
   public getPages(): readonly PageData[] {
+    const json = this.getJSON();
+    const html = this.getHTML();
     return [
       {
         id: 'page-1',
-        content: this.editor.getJSON(),
-        htmlCache: this.editor.getHTML(),
+        content: json,
+        htmlCache: html,
       },
     ];
   }
@@ -473,7 +579,7 @@ export class DocumentEditor {
   public setPageSize(pageSize: PageSize): void {
     if (this.pageSize === pageSize) return;
     this.pageSize = pageSize;
-    this.metrics = measurePageMetrics(pageSize, 24, this.orientation, this.margins);
+    this.metrics = measurePageMetrics(pageSize, DEFAULT_PAGE_GAP_PX, this.orientation, this.margins);
     this.workspaceElement.dataset.pageSize = pageSize;
     this.stageElement.className = `cde-document-stage cde-document-stage--${pageSize}`;
     this.stageElement.style.width = `${this.metrics.pageWidthPx}px`;
@@ -497,6 +603,7 @@ export class DocumentEditor {
       storage.metrics = this.metrics;
       storage.scheduleRefresh?.();
     }
+    this.updatePrintPageStyle();
   }
 
   public getOrientation(): PageOrientation {
@@ -514,16 +621,17 @@ export class DocumentEditor {
   public setOrientation(orientation: PageOrientation): void {
     if (this.orientation === orientation) return;
     this.orientation = orientation;
-    this.metrics = measurePageMetrics(this.pageSize, 24, orientation, this.margins);
+    this.metrics = measurePageMetrics(this.pageSize, DEFAULT_PAGE_GAP_PX, orientation, this.margins);
     this.stageElement.style.width = `${this.metrics.pageWidthPx}px`;
     this.workspaceElement.dataset.orientation = orientation;
     this.applyLayoutStyles();
     this.refreshPaginationMetrics();
+    this.updatePrintPageStyle();
   }
 
   public setMargins(margins: Partial<PageMargins>): void {
     this.margins = { ...this.margins, ...margins };
-    this.metrics = measurePageMetrics(this.pageSize, 24, this.orientation, this.margins);
+    this.metrics = measurePageMetrics(this.pageSize, DEFAULT_PAGE_GAP_PX, this.orientation, this.margins);
     this.applyLayoutStyles();
     this.refreshPaginationMetrics();
     this.updateRuler();
@@ -559,7 +667,12 @@ export class DocumentEditor {
   }
 
   public setHeaderFooter(config: Partial<HeaderFooterConfig>): void {
+    // A locked header/footer only accepts the unlock operation.
+    if (this.headerFooterConfig.locked && config.locked !== false) return;
+    if (this.headerFooterEditor?.isEditing()) this.headerFooterEditor.exit(false, false);
+
     this.headerFooterConfig = { ...this.headerFooterConfig, ...config };
+    this.syncHeaderFooterCapability();
     syncVirtualSheets(
       this.stageElement,
       (idx) => this.getPageMetrics(idx),
@@ -569,7 +682,53 @@ export class DocumentEditor {
     );
     const storage = this.editor.storage.pagePagination as any;
     storage?.scheduleRefresh?.();
+    this.toolbar?.notifyEditorChanged();
     this.emitUpdate();
+  }
+
+  /** Opens the Word-like in-place editor for the header or the footer. */
+  public editHeaderFooter(zone: 'header' | 'footer' = 'header'): void {
+    this.headerFooterEditor?.enter(
+      zone,
+      this.headerFooterConfig.differentFirstPage ? 1 : 0,
+    );
+  }
+
+  public closeHeaderFooterEditor(): void {
+    this.headerFooterEditor?.exit(true);
+  }
+
+  public isHeaderFooterEditing(): boolean {
+    return this.headerFooterEditor?.isEditing() ?? false;
+  }
+
+  public isHeaderFooterLocked(): boolean {
+    return this.headerFooterConfig.locked === true;
+  }
+
+  /** Locks/unlocks in-sheet header and footer editing. */
+  public setHeaderFooterLocked(locked: boolean): void {
+    if (this.headerFooterConfig.locked === locked) return;
+    if (locked) this.headerFooterEditor?.exit(true);
+    this.setHeaderFooter({ locked });
+  }
+
+  private setHeaderFooterEditingMode(editing: boolean): void {
+    this.workspaceElement.classList.toggle('cde-hf-editing', editing);
+    this.workspaceElement.dataset.hfEditing = editing ? 'true' : 'false';
+    this.editor.setEditable(!editing && this.editable && this.restrictions.editable !== false);
+  }
+
+  private syncHeaderFooterCapability(): void {
+    const interactive =
+      this.editable &&
+      this.restrictions.editable !== false &&
+      this.restrictions.allowPageSettings !== false &&
+      this.paginationEnabled;
+    const canEdit = interactive && this.headerFooterConfig.locked !== true;
+    this.stageElement.dataset.hfInteractive = interactive ? 'true' : 'false';
+    this.stageElement.dataset.hfEditable = canEdit ? 'true' : 'false';
+    this.stageElement.dataset.hfLocked = this.headerFooterConfig.locked ? 'true' : 'false';
   }
 
   private applyLayoutStyles(): void {
@@ -581,9 +740,20 @@ export class DocumentEditor {
       pm.style.columnCount = String(this.columns);
       pm.style.columnGap = '2rem';
     }
+    this.stageElement.style.setProperty('--cde-page-height', `${this.metrics.pageHeightPx}px`);
+    this.stageElement.style.setProperty('--cde-body-height', `${this.metrics.bodyHeightPx}px`);
+    this.stageElement.style.setProperty('--cde-body-width', `${this.metrics.bodyWidthPx}px`);
     this.stageElement.dataset.orientation = this.orientation;
     this.stageElement.dataset.columns = String(this.columns);
+    this.notifyMetricsChanged();
     this.updateRuler();
+  }
+
+  private notifyMetricsChanged(): void {
+    // Scoped to this editor: images of other instances must not re-measure.
+    this.editor.view.dom.dispatchEvent(
+      new CustomEvent('cde:page-metrics-changed', { bubbles: true }),
+    );
   }
 
   private updateRuler(): void {
@@ -596,9 +766,15 @@ export class DocumentEditor {
       ext.options.pageSize = this.pageSize;
       ext.options.orientation = this.orientation;
       ext.options.margins = this.margins;
-      const storage = ext.storage as { metrics?: PageMetrics | null; scheduleRefresh?: (() => void) | null };
-      storage.metrics = this.metrics;
-      storage.scheduleRefresh?.();
+      const storage = ext.storage as {
+        metrics?: PageMetrics | null;
+        invalidateLayout?: (() => void) | null;
+        scheduleRefresh?: (() => void) | null;
+      };
+      // Drop cached metrics and previously failed table splits: they were
+      // computed against the old page geometry.
+      storage.metrics = null;
+      (storage.invalidateLayout ?? storage.scheduleRefresh)?.();
     }
   }
 
@@ -608,24 +784,77 @@ export class DocumentEditor {
 
   public setPagination(enabled: boolean): void {
     if (this.paginationEnabled === enabled) return;
+    if (!enabled) this.headerFooterEditor?.exit(true);
     this.paginationEnabled = enabled;
     this.workspaceElement.dataset.pagination = enabled ? 'pages' : 'off';
+    this.syncHeaderFooterCapability();
+    const storage = this.editor.storage.pagePagination as
+      | { setEnabled?: (value: boolean) => void; scheduleRefresh?: () => void }
+      | undefined;
     if (!enabled) {
       this.virtualSheetsElement.replaceChildren();
+      storage?.setEnabled?.(false);
+    } else {
+      storage?.setEnabled?.(true);
+      storage?.scheduleRefresh?.();
     }
   }
 
   public setEditable(editable: boolean): void {
+    if (!editable) this.headerFooterEditor?.exit(true, false);
     this.editable = editable;
-    this.editor.setEditable(editable);
+    this.editor.setEditable(editable && !this.headerFooterEditor?.isEditing());
+    this.syncHeaderFooterCapability();
   }
 
+  /**
+   * Rendered HTML of the document. Table continuation chunks produced by the
+   * pagination engine are merged back, so consumers never persist a layout
+   * artifact as content.
+   */
   public getHTML(): string {
-    return this.editor.getHTML();
+    if (!this.hasPaginationChunks()) return this.editor.getHTML();
+
+    const schema = this.editor.schema;
+    const node = schema.nodeFromJSON(this.getJSON());
+    const fragment = DOMSerializer.fromSchema(schema).serializeFragment(node.content);
+    const container = document.createElement('div');
+    container.appendChild(fragment);
+    return container.innerHTML;
   }
 
+  /** Logical document JSON (pagination chunks merged). */
   public getJSON(): JSONContent {
-    return this.editor.getJSON();
+    return this.getSourceJSON();
+  }
+
+  /**
+   * Same as {@link getJSON}: the document without pagination artifacts.
+   * Explicit alias for integrations that want to make that contract obvious.
+   */
+  public getSourceJSON(): JSONContent {
+    const json = this.editor.getJSON();
+    if (!this.hasPaginationChunks()) return json;
+    return {
+      ...json,
+      content: mergePaginationTablesInJSON(json.content ?? []),
+    };
+  }
+
+  private hasPaginationChunks(): boolean {
+    let found = false;
+    this.editor.state.doc.descendants((node) => {
+      if (found) return false;
+      if (
+        node.type.name === 'table' &&
+        Boolean((node.attrs as { isContinuation?: boolean }).isContinuation)
+      ) {
+        found = true;
+        return false;
+      }
+      return true;
+    });
+    return found;
   }
 
   public setContent(content: DocumentContent, emitUpdate = true): void {
@@ -638,10 +867,12 @@ export class DocumentEditor {
 
   private emitUpdate(): void {
     if (this.destroyed) return;
+    const json = this.getJSON();
+    const html = this.getHTML();
     this.onUpdate?.({
-      html: this.editor.getHTML(),
-      json: this.editor.getJSON(),
-      pages: [...this.getPages()],
+      html,
+      json,
+      pages: [{ id: 'page-1', content: json, htmlCache: html }],
       pageCount: this.pageCount,
     });
   }
@@ -649,7 +880,8 @@ export class DocumentEditor {
   private syncToolbarStats(): void {
     const text = this.editor.getText();
     const characters = text.length;
-    const words = text.trim() ? text.trim().split(/\\s+/).length : 0;
+    const trimmed = text.trim();
+    const words = trimmed ? trimmed.split(/\s+/).length : 0;
     this.toolbar?.setDocumentStats({ characters, words });
     this.toolbar?.setPageCount(this.pageCount);
   }
@@ -667,6 +899,7 @@ export class DocumentEditor {
     this.workspaceElement.dataset.allowImages = String(this.restrictions.allowImages !== false);
     this.workspaceElement.dataset.allowTables = String(this.restrictions.allowTables !== false);
     this.workspaceElement.dataset.allowMarginEditing = String(this.restrictions.allowMarginEditing !== false);
+    this.syncHeaderFooterCapability();
     this.ruler?.update();
     this.toolbar?.notifyEditorChanged();
   }
@@ -675,11 +908,37 @@ export class DocumentEditor {
     return this.getActivePageIndex();
   }
 
+  /** Cheap active-page lookup for ruler updates (avoids re-measuring the doc). */
+  private getActivePageIndexCached(): number {
+    const storage = this.editor.storage.pagePagination as
+      | { activePage?: number }
+      | undefined;
+    return typeof storage?.activePage === 'number'
+      ? storage.activePage
+      : this.getActivePageIndex();
+  }
+
   public getActivePageIndex(): number {
+    // Table cells are separate contenteditable roots. While one is focused,
+    // the pagination storage is the authoritative page (the ProseMirror
+    // selection may still be at the top of the document).
+    const storage = this.editor.storage.pagePagination as
+      | { activePage?: number }
+      | undefined;
+    const active = document.activeElement;
+    const focusInThisEditor =
+      active instanceof Element &&
+      this.editor.view.dom.contains(active) &&
+      Boolean(active.closest('.cde-wt'));
+    if (focusInThisEditor && typeof storage?.activePage === 'number') {
+      return storage.activePage;
+    }
     try {
       const { selection } = this.editor.state;
       const coords = this.editor.view.coordsAtPos(selection.from);
-      const sheets = Array.from(this.virtualSheetsElement.querySelectorAll('.cde-virtual-sheet'));
+      // Query the stage, not the cached container: the pagination engine may
+      // have recreated the sheets layer after a disable/enable cycle.
+      const sheets = Array.from(this.stageElement.querySelectorAll('.cde-virtual-sheet'));
       for (let i = 0; i < sheets.length; i++) {
         const rect = sheets[i].getBoundingClientRect();
         if (coords.top >= rect.top && coords.top <= rect.bottom) {
@@ -770,9 +1029,13 @@ export class DocumentEditor {
     `;
   }
 
+  private handleActivePageChanged = (): void => {
+    this.ruler?.update();
+  };
+
   private handleBeforePrint = (): void => {
-    this.updatePrintPageStyle();
-    const ext = this.editor?.extensionManager?.extensions.find(
+    this.headerFooterEditor?.exit(true);
+    this.updatePrintPageStyle();    const ext = this.editor?.extensionManager?.extensions.find(
       (e) => e.name === 'pagePagination',
     );
     if (ext) {
@@ -792,14 +1055,28 @@ export class DocumentEditor {
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
+    const insideEditor =
+      this.workspaceElement.contains(document.activeElement) ||
+      document.activeElement === document.body;
     if ((e.ctrlKey || e.metaKey) && (e.key === 'p' || e.key === 'P')) {
-      if (
-        this.workspaceElement.contains(document.activeElement) ||
-        document.activeElement === document.body
-      ) {
+      if (insideEditor) {
         e.preventDefault();
         this.print();
       }
+      return;
+    }
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      !e.shiftKey &&
+      !e.altKey &&
+      (e.key === 'k' || e.key === 'K') &&
+      insideEditor &&
+      this.restrictions.allowLinks !== false &&
+      this.editable &&
+      !this.isHeaderFooterEditing()
+    ) {
+      e.preventDefault();
+      openLinkModal({ editor: this.editor });
     }
   };
 
@@ -814,7 +1091,12 @@ export class DocumentEditor {
     window.removeEventListener('beforeprint', this.handleBeforePrint);
     window.removeEventListener('afterprint', this.handleAfterPrint);
     window.removeEventListener('keydown', this.handleKeyDown);
+    this.editor.view.dom.removeEventListener(
+      'cde:active-page-changed',
+      this.handleActivePageChanged,
+    );
     document.getElementById('cde-print-page-style')?.remove();
+    this.headerFooterEditor?.destroy();
     this.ruler?.destroy();
     this.toolbar?.destroy();
     this.contextMenu?.destroy();

@@ -83,24 +83,39 @@ export function changeSelectionCase(editor: Editor, mode: CaseMode): boolean {
 
 const FONT_SIZE_STEPS = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36, 48, 72];
 
-export function parseFontSizePx(value: string | null | undefined): number {
+/** Normalize a CSS font-size (pt, px, em) to points for the Word-like picker. */
+export function parseFontSizePt(value: string | null | undefined): number {
   if (!value) return 12;
-  const n = Number.parseFloat(value);
-  return Number.isFinite(n) ? n : 12;
+  const raw = String(value).trim().toLowerCase();
+  const n = Number.parseFloat(raw);
+  if (!Number.isFinite(n)) return 12;
+  if (raw.endsWith('px')) return Math.round(n * 0.75 * 100) / 100;
+  if (raw.endsWith('em') || raw.endsWith('rem')) return Math.round(n * 12 * 100) / 100;
+  return n;
 }
 
-export function stepFontSizePx(currentPx: number, direction: 1 | -1): number {
-  const exact = FONT_SIZE_STEPS.indexOf(currentPx);
+/** @deprecated Use parseFontSizePt for the document editor's point-based UI. */
+export function parseFontSizePx(value: string | null | undefined): number {
+  return parseFontSizePt(value);
+}
+
+export function stepFontSizePt(currentPt: number, direction: 1 | -1): number {
+  const exact = FONT_SIZE_STEPS.indexOf(currentPt);
   if (exact >= 0) {
     const next = FONT_SIZE_STEPS[exact + direction];
-    return next ?? currentPx;
+    return next ?? currentPt;
   }
   if (direction > 0) {
-    const larger = FONT_SIZE_STEPS.find((s) => s > currentPx);
+    const larger = FONT_SIZE_STEPS.find((s) => s > currentPt);
     return larger ?? FONT_SIZE_STEPS[FONT_SIZE_STEPS.length - 1]!;
   }
-  const smaller = [...FONT_SIZE_STEPS].reverse().find((s) => s < currentPx);
+  const smaller = [...FONT_SIZE_STEPS].reverse().find((s) => s < currentPt);
   return smaller ?? FONT_SIZE_STEPS[0]!;
+}
+
+/** @deprecated Use stepFontSizePt. */
+export function stepFontSizePx(currentPx: number, direction: 1 | -1): number {
+  return stepFontSizePt(currentPx, direction);
 }
 
 export { FONT_SIZE_STEPS };

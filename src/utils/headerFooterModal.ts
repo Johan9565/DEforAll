@@ -178,6 +178,14 @@ export function openHeaderFooterModal({
                 <span>Página X de Y (Ej. "Página 1 de 5")</span>
               </label>
               <label class="flex items-center gap-2 cursor-pointer">
+                <input type="radio" name="pgFmt" value="hoja_x" ${fmt === 'hoja_x' ? 'checked' : ''} />
+                <span>Hoja X (Ej. "Hoja 1")</span>
+              </label>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input type="radio" name="pgFmt" value="hoja_x_of_y" ${fmt === 'hoja_x_of_y' ? 'checked' : ''} />
+                <span>Hoja X de Y (Ej. "Hoja 1 de 5")</span>
+              </label>
+              <label class="flex items-center gap-2 cursor-pointer">
                 <input type="radio" name="pgFmt" value="simple" ${fmt === 'simple' ? 'checked' : ''} />
                 <span>Número simple (Ej. "1")</span>
               </label>

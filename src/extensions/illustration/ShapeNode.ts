@@ -44,14 +44,46 @@ export const ShapeNode = Node.create({
 
   addAttributes() {
     return {
-      shapeId: { default: 'rounded-rect' },
-      width: { default: 220 },
-      height: { default: 120 },
-      fill: { default: '#2563eb' },
-      stroke: { default: '#1e40af' },
-      strokeWidth: { default: 2 },
-      text: { default: '' },
-      textColor: { default: '#ffffff' },
+      shapeId: {
+        default: 'rounded-rect',
+        parseHTML: (el) => el.getAttribute('data-shape-id') || 'rounded-rect',
+        renderHTML: (attrs) => ({ 'data-shape-id': attrs.shapeId || 'rounded-rect' }),
+      },
+      width: {
+        default: 220,
+        parseHTML: (el) => Number(el.getAttribute('data-width')) || 220,
+        renderHTML: (attrs) => ({ 'data-width': String(attrs.width || 220) }),
+      },
+      height: {
+        default: 120,
+        parseHTML: (el) => Number(el.getAttribute('data-height')) || 120,
+        renderHTML: (attrs) => ({ 'data-height': String(attrs.height || 120) }),
+      },
+      fill: {
+        default: '#2563eb',
+        parseHTML: (el) => el.getAttribute('data-fill') || '#2563eb',
+        renderHTML: (attrs) => ({ 'data-fill': attrs.fill || '#2563eb' }),
+      },
+      stroke: {
+        default: '#1e40af',
+        parseHTML: (el) => el.getAttribute('data-stroke') || '#1e40af',
+        renderHTML: (attrs) => ({ 'data-stroke': attrs.stroke || '#1e40af' }),
+      },
+      strokeWidth: {
+        default: 2,
+        parseHTML: (el) => Number(el.getAttribute('data-stroke-width')) || 2,
+        renderHTML: (attrs) => ({ 'data-stroke-width': String(attrs.strokeWidth ?? 2) }),
+      },
+      text: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-text') || '',
+        renderHTML: (attrs) => ({ 'data-text': attrs.text || '' }),
+      },
+      textColor: {
+        default: '#ffffff',
+        parseHTML: (el) => el.getAttribute('data-text-color') || '#ffffff',
+        renderHTML: (attrs) => ({ 'data-text-color': attrs.textColor || '#ffffff' }),
+      },
     };
   },
 

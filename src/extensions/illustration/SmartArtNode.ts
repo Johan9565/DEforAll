@@ -44,7 +44,11 @@ export const SmartArtNode = Node.create({
 
   addAttributes() {
     return {
-      templateId: { default: 'chevron-process' },
+      templateId: {
+        default: 'chevron-process',
+        parseHTML: (el) => el.getAttribute('data-template-id') || 'chevron-process',
+        renderHTML: (attrs) => ({ 'data-template-id': attrs.templateId || 'chevron-process' }),
+      },
       items: {
         default: [
           { id: '1', title: 'Fase 1', desc: 'Inicio' },
@@ -61,9 +65,21 @@ export const SmartArtNode = Node.create({
         },
         renderHTML: (attrs) => ({ 'data-sa-items': JSON.stringify(attrs.items) }),
       },
-      paletteId: { default: 'blue' },
-      width: { default: 720 },
-      height: { default: 280 },
+      paletteId: {
+        default: 'blue',
+        parseHTML: (el) => el.getAttribute('data-palette-id') || 'blue',
+        renderHTML: (attrs) => ({ 'data-palette-id': attrs.paletteId || 'blue' }),
+      },
+      width: {
+        default: 720,
+        parseHTML: (el) => Number(el.getAttribute('data-width')) || 720,
+        renderHTML: (attrs) => ({ 'data-width': String(attrs.width || 720) }),
+      },
+      height: {
+        default: 280,
+        parseHTML: (el) => Number(el.getAttribute('data-height')) || 280,
+        renderHTML: (attrs) => ({ 'data-height': String(attrs.height || 280) }),
+      },
     };
   },
 

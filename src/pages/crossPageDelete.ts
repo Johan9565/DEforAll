@@ -1,3 +1,8 @@
+/**
+ * @internal
+ * Legacy cross-page selection/deletion from the independent-pages prototype.
+ * The continuous engine keeps a single ProseMirror document, so it is unused.
+ */
 import {
   Editor,
   generateHTML,

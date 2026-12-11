@@ -72,13 +72,27 @@ export interface HeaderFooterConfig {
   headerRight?: string;
   headerLine?: boolean;
 
+  /** Optional letterhead image rendered in the top margin on every page. */
+  headerImage?: string;
+  headerImageAlt?: string;
+  headerImageWidth?: number | string;
+  headerImageHeight?: number | string;
+  headerImageAlign?: 'left' | 'center' | 'right';
+
   showFooter: boolean;
   footerLeft?: string;
   footerCenter?: string;
   footerRight?: string;
   footerLine?: boolean;
 
-  pageNumberFormat?: 'none' | 'simple' | 'page_x' | 'page_x_of_y';
+  /** Optional footer image rendered in the bottom margin on every page. */
+  footerImage?: string;
+  footerImageAlt?: string;
+  footerImageWidth?: number | string;
+  footerImageHeight?: number | string;
+  footerImageAlign?: 'left' | 'center' | 'right';
+
+  pageNumberFormat?: 'none' | 'simple' | 'page_x' | 'page_x_of_y' | 'hoja_x' | 'hoja_x_of_y';
   pageNumberPosition?:
     | 'header-left'
     | 'header-center'
@@ -87,4 +101,6 @@ export interface HeaderFooterConfig {
     | 'footer-center'
     | 'footer-right';
   differentFirstPage?: boolean;
+  /** When true, the header/footer cannot be edited (in the sheet or the modal). */
+  locked?: boolean;
 }

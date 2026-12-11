@@ -1,4 +1,5 @@
 import { Node, mergeAttributes } from '@tiptap/core';
+import { NodeSelection } from '@tiptap/pm/state';
 import { CustomImageView } from './CustomImageView';
 
 export interface CustomImageOptions {
@@ -147,7 +148,22 @@ export const CustomImage = Node.create<CustomImageOptions>({
         (options) =>
         ({ state, dispatch }) => {
           const { selection } = state;
-          const pos = selection.from;
+          let pos: number | null = null;
+
+          if (selection instanceof NodeSelection && selection.node.type.name === this.name) {
+            pos = selection.from;
+          } else {
+            const $from = selection.$from;
+            if ($from.nodeAfter?.type.name === this.name) {
+              pos = $from.pos;
+            } else if ($from.nodeBefore?.type.name === this.name) {
+              pos = $from.pos - $from.nodeBefore.nodeSize;
+            } else if ($from.parent.type.name === this.name) {
+              pos = $from.before();
+            }
+          }
+
+          if (pos === null) return false;
           const node = state.doc.nodeAt(pos);
           if (node?.type.name !== this.name) return false;
           if (dispatch) {

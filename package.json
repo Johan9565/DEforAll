@@ -24,7 +24,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:e2e": "playwright test"
   },
   "peerDependencies": {
     "@tiptap/core": "^2.11.0",

@@ -406,7 +406,18 @@ export function echartsToSvgDataUri(option: echarts.EChartsCoreOption, width = 8
   document.body.appendChild(host);
   try {
     const chart = echarts.init(host, undefined, { renderer: 'svg', width, height });
-    chart.setOption(option);
+    // Serialize the final frame: ECharts' default entrance animation can leave
+    // the SVG with axes but without series when captured immediately.
+    chart.setOption(
+      {
+        ...option,
+        animation: false,
+        animationDuration: 0,
+        animationDurationUpdate: 0,
+      },
+      { notMerge: true, lazyUpdate: false },
+    );
+    chart.getZr().refresh?.();
     const svg = host.querySelector('svg');
     if (!svg) return '';
     // Ensure explicit size attrs so TipTap/CustomImage can size the node

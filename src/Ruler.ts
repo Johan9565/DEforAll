@@ -50,6 +50,7 @@ export class Ruler {
 
   private scrollHandler?: () => void;
   private destroyed = false;
+  private lastLayoutKey = '';
 
   constructor(options: RulerOptions) {
     this.stageElement = options.stageElement;
@@ -60,7 +61,6 @@ export class Ruler {
     this.unit = options.defaultUnit ?? 'cm';
 
     this.buildDom();
-    this.attachScrollSync();
     this.update();
   }
 
@@ -205,20 +205,6 @@ export class Ruler {
     document.body.appendChild(this.tooltipEl);
 
     this.attachDragEvents();
-  }
-
-  private attachScrollSync(): void {
-    let ticking = false;
-    this.scrollHandler = () => {
-      if (!ticking && !this.destroyed && this.visible) {
-        window.requestAnimationFrame(() => {
-          this.syncVerticalRulerPosition();
-          ticking = false;
-        });
-        ticking = true;
-      }
-    };
-    window.addEventListener('scroll', this.scrollHandler, { passive: true });
   }
 
   public syncVerticalRulerPosition(): void {
@@ -452,15 +438,24 @@ export class Ruler {
     const pw = metrics.pageWidthPx;
     const ph = metrics.pageHeightPx;
     const { top, right, bottom, left } = metrics.margins;
+    const layoutKey = `${pw}|${ph}|${top}|${right}|${bottom}|${left}|${this.unit}`;
+
+    // The vertical ruler follows the active sheet. This is cheap now that the
+    // active page is read from pagination storage instead of re-measuring the
+    // whole document.
+    this.syncVerticalRulerPosition();
+
+    // Selection changes used to rebuild hundreds of tick elements and rewrite
+    // every handle style on each keystroke. Only do that when the geometry or
+    // unit really changed.
+    if (layoutKey === this.lastLayoutKey) return;
+    this.lastLayoutKey = layoutKey;
 
     // Synchronize CSS custom property for exact centering alignment
     const halfWidth = `${pw / 2}px`;
     this.topBarEl.style.setProperty('--ruler-half-width', halfWidth);
     this.mainRowEl.style.setProperty('--ruler-half-width', halfWidth);
     this.stageElement.style.setProperty('--ruler-half-width', halfWidth);
-
-    // Sync vertical position with active sheet
-    this.syncVerticalRulerPosition();
 
     // Horizontal Ruler dimensions
     this.hRulerEl.style.width = `${pw}px`;

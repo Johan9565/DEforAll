@@ -11,6 +11,10 @@ dist
 dist-ssr
 *.local
 
+# Tests
+test-results
+playwright-report
+
 # Editor
 .vscode/*
 !.vscode/extensions.json

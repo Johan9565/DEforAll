@@ -1,3 +1,8 @@
+/**
+ * @internal
+ * Legacy table splitter used by the independent-pages prototype. The active
+ * engine splits tables through `extensions/tablePagination.ts`.
+ */
 import type { JSONContent } from '@tiptap/core';
 import { splitAttrsAtRow, normalizeAttrs, cloneAttrs, MIN_ROW_HEIGHT, type WidgetTableAttrs } from '../extensions/widgetTable/model';
 

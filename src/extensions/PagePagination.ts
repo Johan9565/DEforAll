@@ -1,12 +1,21 @@
 import { Extension } from '@tiptap/core';
-import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import type { HeaderFooterConfig, PageConfig, PageMargins, PageOrientation, PageSize, PaginationResult } from '../types';
-import { measurePageMetrics, resolvePageMetrics, type PageMetrics } from './pageMetrics';
+import { measurePageMetrics, resolvePageMetrics, DEFAULT_PAGE_GAP_PX, type PageMetrics } from './pageMetrics';
 import { syncVirtualSheets } from './virtualPageLayout';
+import {
+  collectPageUnits,
+  computePageBreaks,
+  createGeometryResolver,
+  createSpacerWidget,
+  pageSignature,
+  type PageBreakSpec,
+} from './paginationEngine';
+import { splitTableAtPosition } from './tablePagination';
 
 export interface PagePaginationOptions {
+  enabled?: boolean;
   pageSize: PageSize;
   orientation?: PageOrientation;
   margins?: PageMargins;
@@ -14,6 +23,8 @@ export interface PagePaginationOptions {
   getPageConfig?: (pageIndex: number) => PageConfig | undefined;
   getHeaderFooter?: () => HeaderFooterConfig | undefined;
   onPaginated?: (result: PaginationResult) => void;
+  /** Called when the layout did not converge within the pass limit. */
+  onLayoutWarning?: (info: { passes: number; pageCount: number }) => void;
 }
 
 export type PagePaginationStorage = {
@@ -22,37 +33,42 @@ export type PagePaginationStorage = {
   scheduleRefresh: (() => void) | null;
   requestRefresh: (() => void) | null;
   applyLayoutSync: (() => void) | null;
-  setGapPx: ((gap: number) => void) | null;
+  /** Forget caches and retry failed table splits after metrics change. */
+  invalidateLayout: (() => void) | null;
+  setActivePage: ((pageIndex: number) => void) | null;
+  setEnabled: ((enabled: boolean) => void) | null;
+  /** Last computed page index under the caret. */
+  activePage: number;
+  enabled: boolean;
 };
+
+const MAX_LAYOUT_PASSES = 5;
 
 export const pagePaginationPluginKey = new PluginKey<DecorationSet>('cdePagePagination');
 const paginationMetaKey = 'cdePagePagination';
 
-function createSpacerWidget(height: number, isInsideList = false): HTMLElement {
-  const spacer = document.createElement(isInsideList ? 'li' : 'div');
-  spacer.className = 'cde-page-break' + (isInsideList ? ' cde-page-break--list' : '');
-  spacer.style.display = 'block';
-  spacer.style.width = '100%';
-  spacer.style.height = `${Math.max(1, Math.round(height))}px`;
-  spacer.style.pointerEvents = 'none';
-  spacer.style.userSelect = 'none';
-  spacer.setAttribute('aria-hidden', 'true');
-  if (isInsideList) {
-    spacer.style.listStyle = 'none';
-    spacer.style.margin = '0';
-    spacer.style.padding = '0';
-    spacer.style.border = 'none';
+function selectionPageIndex(view: import('@tiptap/pm/view').EditorView, lastKnown: number): number {
+  try {
+    const sheets = Array.from(
+      view.dom
+        .closest('.cde-document-stage')
+        ?.querySelectorAll<HTMLElement>('.cde-virtual-sheet') ?? [],
+    );
+    if (sheets.length === 0) return 0;
+    const coords = view.coordsAtPos(view.state.selection.from);
+    const y = coords.top;
+    for (let i = 0; i < sheets.length; i += 1) {
+      const r = sheets[i]!.getBoundingClientRect();
+      if (y >= r.top && y <= r.bottom) return i;
+    }
+    // Between sheets (bottom margin / gap): choose nearest previous sheet.
+    for (let i = sheets.length - 1; i >= 0; i -= 1) {
+      if (y >= sheets[i]!.getBoundingClientRect().top) return i;
+    }
+    return lastKnown;
+  } catch {
+    return lastKnown;
   }
-  return spacer;
-}
-
-interface PageableUnit {
-  pos: number;
-  node: ProseMirrorNode;
-  domEl: HTMLElement;
-  isTable: boolean;
-  isInsideList: boolean;
-  isForcedBreak?: boolean;
 }
 
 export const PagePagination = Extension.create<
@@ -63,11 +79,13 @@ export const PagePagination = Extension.create<
 
   addOptions() {
     return {
+      enabled: true,
       pageSize: 'letter',
       orientation: 'portrait',
       margins: undefined,
-      gapPx: 24,
+      gapPx: DEFAULT_PAGE_GAP_PX,
       onPaginated: undefined,
+      onLayoutWarning: undefined,
     };
   },
 
@@ -78,7 +96,11 @@ export const PagePagination = Extension.create<
       scheduleRefresh: null,
       requestRefresh: null,
       applyLayoutSync: null,
-      setGapPx: null,
+      invalidateLayout: null,
+      setActivePage: null,
+      setEnabled: null,
+      activePage: 0,
+      enabled: this.options.enabled ?? true,
     };
   },
 
@@ -106,18 +128,24 @@ export const PagePagination = Extension.create<
         view(view) {
           let raf = 0;
           let lastSignature = '';
+          let lastReportedSignature = '';
           let isApplying = false;
           let ro: ResizeObserver | null = null;
+          let layoutTimer: ReturnType<typeof setTimeout> | null = null;
+          let layoutPasses = 0;
+          let failedTableSplits = new Set<number>();
 
           const stageEl = () =>
             view.dom.closest<HTMLElement>('.cde-document-stage') ||
             view.dom.closest<HTMLElement>('.cde-workspace');
 
+          const gapPx = extension.options.gapPx ?? DEFAULT_PAGE_GAP_PX;
+
           const getBaseMetrics = (): PageMetrics => {
             if (!extension.storage.metrics) {
               extension.storage.metrics = measurePageMetrics(
                 extension.options.pageSize,
-                extension.options.gapPx ?? 24,
+                gapPx,
                 extension.options.orientation,
                 extension.options.margins,
               );
@@ -125,336 +153,294 @@ export const PagePagination = Extension.create<
             return extension.storage.metrics;
           };
 
+          // Resolved metrics are memoized per pass: with per-page configs the
+          // page box used to be re-measured on every geometry probe.
+          let pageMetricsCache = new Map<number, PageMetrics>();
           const getPageMetrics = (pageIndex: number): PageMetrics => {
+            const cached = pageMetricsCache.get(pageIndex);
+            if (cached) return cached;
             const base = getBaseMetrics();
             const config = extension.options.getPageConfig?.(pageIndex);
-            if (!config) return base;
-            return resolvePageMetrics(base, config, extension.options.gapPx ?? 24);
+            const resolved = config ? resolvePageMetrics(base, config, gapPx) : base;
+            pageMetricsCache.set(pageIndex, resolved);
+            return resolved;
           };
 
-          interface SheetGeometry {
-            pageIndex: number;
-            sheetTop: number;
-            contentTop: number;
-            contentBottom: number;
-            sheetBottom: number;
-            nextSheetTop: number;
-            metrics: PageMetrics;
-          }
-
-          const sheetsCache: SheetGeometry[] = [];
-          const getSheetGeometry = (idx: number): SheetGeometry => {
-            while (sheetsCache.length <= idx) {
-              const i = sheetsCache.length;
-              const m = getPageMetrics(i);
-              const gap = extension.options.gapPx ?? 24;
-              const sheetTop = i === 0 ? 0 : sheetsCache[i - 1].nextSheetTop;
-              const contentTop = sheetTop + m.margins.top;
-              const contentBottom = contentTop + m.bodyHeightPx;
-              const sheetBottom = sheetTop + m.pageHeightPx;
-              const nextSheetTop = sheetBottom + gap;
-
-              sheetsCache.push({
-                pageIndex: i,
-                sheetTop,
-                contentTop,
-                contentBottom,
-                sheetBottom,
-                nextSheetTop,
-                metrics: m,
-              });
-            }
-            return sheetsCache[idx];
+          let geometry = createGeometryResolver(getPageMetrics, gapPx);
+          const resetGeometry = (): void => {
+            pageMetricsCache = new Map<number, PageMetrics>();
+            geometry = createGeometryResolver(getPageMetrics, gapPx);
           };
 
-          const collectUnits = (doc: ProseMirrorNode): PageableUnit[] => {
-            const units: PageableUnit[] = [];
-            let pos = 0;
-
-            for (let i = 0; i < doc.childCount; i += 1) {
-              const child = doc.child(i);
-              const typeName = child.type.name;
-
-              if (
-                typeName === 'bulletList' ||
-                typeName === 'orderedList' ||
-                typeName === 'taskList'
-              ) {
-                let itemPos = pos + 1;
-                for (let j = 0; j < child.childCount; j += 1) {
-                  const item = child.child(j);
-                  const itemDom = view.nodeDOM(itemPos);
-                  if (itemDom instanceof HTMLElement) {
-                    units.push({
-                      pos: itemPos,
-                      node: item,
-                      domEl: itemDom,
-                      isTable: false,
-                      isInsideList: true,
-                    });
-                  }
-                  itemPos += item.nodeSize;
-                }
-              } else if (typeName === 'blockquote') {
-                let innerPos = pos + 1;
-                for (let j = 0; j < child.childCount; j += 1) {
-                  const inner = child.child(j);
-                  const innerDom = view.nodeDOM(innerPos);
-                  if (innerDom instanceof HTMLElement) {
-                    units.push({
-                      pos: innerPos,
-                      node: inner,
-                      domEl: innerDom,
-                      isTable: false,
-                      isInsideList: false,
-                    });
-                  }
-                  innerPos += inner.nodeSize;
-                }
-              } else {
-                const dom = view.nodeDOM(pos);
-                if (dom instanceof HTMLElement) {
-                  // Detect explicit page breaks: <p style="break-before: page">
-                  const style = dom.getAttribute('style') || '';
-                  const isForcedBreak = typeName === 'pageBreak' || style.includes('break-before: page') || style.includes('break-before:page');
-                  units.push({
-                    pos,
-                    node: child,
-                    domEl: dom,
-                    isTable: dom.classList.contains('cde-wt') || typeName === 'table',
-                    isInsideList: false,
-                    isForcedBreak,
-                  });
-                }
-              }
-
-              pos += child.nodeSize;
-            }
-
-            // Fallback to top-level view.dom.children if nodeDOM couldn't find items
-            if (units.length === 0) {
-              const domBlocks = Array.from(view.dom.children).filter(
-                (el) =>
-                  !el.classList.contains('cde-page-break') &&
-                  !el.classList.contains('cde-virtual-sheets') &&
-                  el.getAttribute('aria-hidden') !== 'true',
-              ) as HTMLElement[];
-
-              let fallbackPos = 0;
-              for (let i = 0; i < doc.childCount; i += 1) {
-                const child = doc.child(i);
-                const domEl = domBlocks[i];
-                if (domEl) {
-                  units.push({
-                    pos: fallbackPos,
-                    node: child,
-                    domEl,
-                    isTable: domEl.classList.contains('cde-wt') || child.type.name === 'table',
-                    isInsideList: false,
-                  });
-                }
-                fallbackPos += child.nodeSize;
-              }
-            }
-
-            return units;
+          /** True only when the focused element belongs to this editor. */
+          const focusInTable = (): boolean => {
+            const active = document.activeElement;
+            return (
+              active instanceof Element &&
+              view.dom.contains(active) &&
+              Boolean(active.closest('.cde-wt, .cde-wt__cell'))
+            );
           };
+
+          const markActiveSheet = (pageIndex: number) => {
+            extension.storage.activePage = pageIndex;
+            const container = stageEl();
+            if (!container) return;
+            const sheets = container.querySelectorAll<HTMLElement>('.cde-virtual-sheet');
+            sheets.forEach((sheet, index) => {
+              const active = index === pageIndex;
+              sheet.classList.toggle('is-active', active);
+              if (active) sheet.dataset.active = 'true';
+              else delete sheet.dataset.active;
+            });
+            container.dataset.activePage = String(pageIndex + 1);
+          };
+
+          const focusedTablePage = (): number | null => {
+            if (!focusInTable()) return null;
+            return typeof extension.storage.activePage === 'number'
+              ? extension.storage.activePage
+              : null;
+          };
+
+          // A focused table cell is its own contenteditable root, so the
+          // ProseMirror selection (and `selectionPageIndex`) can still point to
+          // the previous page. Preserve the page reported by the table view.
+          const layoutActivePage = (): number =>
+            focusedTablePage() ?? selectionPageIndex(view, extension.storage.activePage);
 
           const applyLayout = () => {
-            if (isApplying || !view.dom) return;
+            if (isApplying || !view.dom || view.isDestroyed) return;
+            // Editing a table cell is its own contenteditable island. Running
+            // pagination while it has focus made the page count jump (e.g. a
+            // phantom page 5) because table splits and line measurements are
+            // temporarily inconsistent. Defer until the cell loses focus.
+            if (focusInTable()) {
+              return;
+            }
             isApplying = true;
-            sheetsCache.length = 0;
-
-            const gapPx = extension.options.gapPx ?? 24;
-            const doc = view.state.doc;
-            const units = collectUnits(doc);
-
-            const breaks: Array<{
-              pos: number;
-              spacerHeight: number;
-              pageIndex: number;
-              isInsideList: boolean;
-            }> = [];
-
-            const pmTop = view.dom.getBoundingClientRect().top;
-            const allBreaks = Array.from(view.dom.querySelectorAll('.cde-page-break')) as HTMLElement[];
-
-            let breakIdx = 0;
-            let precedingBreaksHeight = 0;
-            let cumulativeSpacerShift = 0;
-            let currentSheetIndex = 0;
-
-            for (let i = 0; i < units.length; i += 1) {
-              const unit = units[i];
-              const domEl = unit.domEl;
-
-              while (
-                breakIdx < allBreaks.length &&
-                (allBreaks[breakIdx].compareDocumentPosition(domEl) & Node.DOCUMENT_POSITION_FOLLOWING)
-              ) {
-                precedingBreaksHeight += allBreaks[breakIdx].offsetHeight;
-                breakIdx += 1;
+            try {
+              resetGeometry();
+              if (!extension.storage.enabled) {
+                if (lastSignature !== 'disabled') {
+                  lastSignature = 'disabled';
+                  const tr = view.state.tr
+                    .setMeta(pagePaginationPluginKey, { decorations: DecorationSet.empty })
+                    .setMeta(paginationMetaKey, true)
+                    .setMeta('addToHistory', false);
+                  view.dispatch(tr);
+                }
+                const container = stageEl();
+                if (container) {
+                  // Keep the layers mounted: the host keeps a reference to the
+                  // sheets container and removing it left `getActivePageIndex`
+                  // reading a detached node. Clearing children is enough.
+                  container
+                    .querySelectorAll('.cde-virtual-sheets, .cde-virtual-hf-overlay')
+                    .forEach((el) => el.replaceChildren());
+                  delete container.dataset.virtualSheetsSignature;
+                  container.dataset.pageCount = '1';
+                  container.style.minHeight = '';
+                }
+                extension.storage.pageCount = 1;
+                extension.options.onPaginated?.({ pageCount: 1 });
+                return;
               }
 
-              const currentTop = Math.round(domEl.getBoundingClientRect().top - pmTop);
-              const naturalTop = Math.max(0, currentTop - precedingBreaksHeight);
+              const baseBodyHeight = getBaseMetrics().bodyHeightPx;
 
-              let unitHeight = domEl.offsetHeight;
-              if (unit.isTable) {
-                const tableEl = domEl.tagName === 'TABLE' ? (domEl as HTMLTableElement) : domEl.querySelector<HTMLTableElement>('table');
-                if (tableEl && tableEl.offsetHeight > unitHeight) {
-                  unitHeight = tableEl.offsetHeight;
+              const { units, forcedBreaks } = collectPageUnits(view, baseBodyHeight);
+              const { breaks, pageCount, tableSplit } = computePageBreaks(units, forcedBreaks, {
+                geometry,
+                gapPx,
+                canSplitTable: (pos) => !failedTableSplits.has(pos),
+              });
+              const signature = pageSignature(breaks, pageCount);
+
+              if (tableSplit) {
+                const split = splitTableAtPosition(
+                  view,
+                  tableSplit.pos,
+                  tableSplit.maxHeight,
+                );
+                if (split) {
+                  schedule();
+                  return;
+                }
+                failedTableSplits.add(tableSplit.pos);
+                schedule();
+                return;
+              }
+
+              extension.storage.pageCount = pageCount;
+
+              const currentDecorations =
+                pagePaginationPluginKey.getState(view.state)?.find() ?? [];
+              const decorationsIntact =
+                currentDecorations.length === breaks.length &&
+                breaks.every((b, i) => currentDecorations[i]?.from === b.pos);
+
+              if (signature !== lastSignature || !decorationsIntact) {
+                lastSignature = signature;
+                const decorations = DecorationSet.create(
+                  view.state.doc,
+                  breaks.map((b: PageBreakSpec) =>
+                    Decoration.widget(
+                      b.pos,
+                      () => createSpacerWidget(b.height, b.inline),
+                      {
+                        side: -1,
+                        key: `cde-pb-${b.pos}-${b.height}-${b.inline ? 'i' : 'b'}`,
+                      },
+                    ),
+                  ),
+                );
+
+                const tr = view.state.tr
+                  .setMeta(pagePaginationPluginKey, { decorations })
+                  .setMeta(paginationMetaKey, true)
+                  .setMeta('addToHistory', false);
+                view.dispatch(tr);
+
+                // The new spacer DOM changes line wrapping. Re-measure once the
+                // browser has laid it out, so inline paragraph breaks converge.
+                layoutPasses += 1;
+                if (layoutPasses < MAX_LAYOUT_PASSES) {
+                  schedule();
+                } else {
+                  // Stop silently accepting a layout that keeps moving.
+                  extension.options.onLayoutWarning?.({ passes: layoutPasses, pageCount });
                 }
               } else {
-                const images = domEl.querySelectorAll<HTMLElement>('img, .cde-image-box, .cde-image-container');
-                images.forEach((img) => {
-                  const bottom = img.offsetTop + img.offsetHeight;
-                  if (bottom > unitHeight) unitHeight = bottom;
-                });
+                layoutPasses = 0;
               }
 
-              let currentSheet = getSheetGeometry(currentSheetIndex);
-              let placedTop = naturalTop + cumulativeSpacerShift;
-              let placedBottom = placedTop + unitHeight;
-
-              // Heading orphan prevention: heading needs its height plus at least 48px of following content
-              let minNeeded = unitHeight;
-              if (unit.node.type.name === 'heading') {
-                const nextUnit = units[i + 1];
-                if (nextUnit) {
-                  minNeeded += Math.min(nextUnit.domEl.offsetHeight || 40, 50);
-                }
+              const container = stageEl();
+              if (container) {
+                syncVirtualSheets(
+                  container,
+                  getPageMetrics,
+                  pageCount,
+                  gapPx,
+                  extension.options.getHeaderFooter?.(),
+                );
+                container.dataset.pageCount = String(pageCount);
               }
 
-              // Forced page break: <p style="break-before: page">
-              const isForcedBreak = unit.isForcedBreak && placedTop > currentSheet.contentTop + 2;
+              const active = layoutActivePage();
+              markActiveSheet(active);
 
-              const overflowsCurrent =
-                (placedTop + minNeeded > currentSheet.contentBottom &&
-                  placedTop > currentSheet.contentTop) ||
-                isForcedBreak;
+              // Table chunks are only created by the page breaker, which splits
+              // at row boundaries against the space actually available. Rows are
+              // never moved between chunks afterwards: rebalancing was a
+              // document mutation outside the undo history, so undoing an edit
+              // could duplicate rows or leave a row stranded on the wrong page.
+              // The trade-off is a few unused pixels at the bottom of a page,
+              // never incorrect content.
 
-              if (overflowsCurrent) {
-                currentSheetIndex += 1;
-                const nextSheet = getSheetGeometry(currentSheetIndex);
-
-                const newShift = Math.max(cumulativeSpacerShift, nextSheet.contentTop - naturalTop);
-                const spacerHeight = Math.max(1, Math.round(newShift - cumulativeSpacerShift));
-
-                breaks.push({
-                  pos: unit.pos,
-                  spacerHeight,
-                  pageIndex: currentSheetIndex,
-                  isInsideList: unit.isInsideList,
-                });
-
-                cumulativeSpacerShift = newShift;
-                placedTop = naturalTop + cumulativeSpacerShift;
-                placedBottom = placedTop + unitHeight;
-                currentSheet = nextSheet;
+              // Emitting on every pass serialized the entire document several
+              // times and amplified the pagination loop into a visible freeze.
+              if (signature !== lastReportedSignature) {
+                lastReportedSignature = signature;
+                extension.options.onPaginated?.({ pageCount });
               }
-
-              while (placedBottom > getSheetGeometry(currentSheetIndex).sheetBottom) {
-                currentSheetIndex += 1;
-              }
+            } finally {
+              isApplying = false;
             }
-            const pageCount = Math.max(1, currentSheetIndex + 1);
-            extension.storage.pageCount = pageCount;
-
-            const signature = `${pageCount}:${breaks
-              .map((b) => `${b.pos}:${Math.round(b.spacerHeight)}:${b.isInsideList ? 1 : 0}`)
-              .join('|')}`;
-
-            if (signature !== lastSignature) {
-              lastSignature = signature;
-
-              const decorations = DecorationSet.create(
-                view.state.doc,
-                breaks.map((b) =>
-                  Decoration.widget(
-                    b.pos,
-                    () => createSpacerWidget(b.spacerHeight, b.isInsideList),
-                    {
-                      side: -1,
-                      key: `break-${b.pos}-${b.pageIndex}`,
-                    },
-                  ),
-                ),
-              );
-
-              const tr = view.state.tr
-                .setMeta(pagePaginationPluginKey, { decorations })
-                .setMeta(paginationMetaKey, true)
-                .setMeta('addToHistory', false);
-              view.dispatch(tr);
-            }
-
-            const container = stageEl();
-            if (container) {
-              syncVirtualSheets(
-                container,
-                (idx) => getPageMetrics(idx),
-                pageCount,
-                gapPx,
-                extension.options.getHeaderFooter?.(),
-              );
-              container.dataset.pageCount = String(pageCount);
-            }
-
-            extension.options.onPaginated?.({ pageCount });
-            isApplying = false;
           };
 
           const schedule = () => {
             cancelAnimationFrame(raf);
-            raf = requestAnimationFrame(() => {
-              applyLayout();
-            });
+            raf = requestAnimationFrame(() => applyLayout());
+          };
+
+          const scheduleSoon = () => {
+            if (layoutTimer) clearTimeout(layoutTimer);
+            layoutTimer = setTimeout(() => {
+              layoutTimer = null;
+              schedule();
+            }, 40);
+          };
+
+          const resetLayoutState = (): void => {
+            extension.storage.metrics = null;
+            lastSignature = '';
+            lastReportedSignature = '';
+            layoutPasses = 0;
+            failedTableSplits = new Set<number>();
+            resetGeometry();
           };
 
           extension.storage.scheduleRefresh = schedule;
           extension.storage.requestRefresh = schedule;
           extension.storage.applyLayoutSync = () => {
-            extension.storage.metrics = null;
+            resetLayoutState();
             applyLayout();
           };
-          extension.storage.setGapPx = (gap: number) => {
-            extension.options.gapPx = gap;
-            extension.storage.metrics = null;
-            applyLayout();
+          extension.storage.invalidateLayout = () => {
+            // Margins, page size and orientation changed: cached metrics and
+            // previously failed table splits are no longer valid.
+            resetLayoutState();
+            schedule();
+          };
+          extension.storage.setActivePage = markActiveSheet;
+          extension.storage.setEnabled = (enabled: boolean) => {
+            if (extension.storage.enabled === enabled) return;
+            extension.storage.enabled = enabled;
+            resetLayoutState();
+            if (enabled) schedule();
+            else applyLayout();
           };
 
           if (typeof ResizeObserver !== 'undefined' && view.dom) {
-            ro = new ResizeObserver(() => {
-              schedule();
-            });
+            ro = new ResizeObserver(() => scheduleSoon());
             ro.observe(view.dom);
           }
 
           if (typeof document !== 'undefined' && document.fonts?.ready) {
-            document.fonts.ready.then(() => {
-              schedule();
-            });
+            document.fonts.ready.then(() => schedule()).catch(() => undefined);
           }
 
-          requestAnimationFrame(() => {
-            applyLayout();
-          });
+          // Images can change the flow after layout has already run.
+          if (typeof document !== 'undefined') {
+            view.dom.addEventListener('load', schedule, true);
+            view.dom.addEventListener('transitionend', scheduleSoon, true);
+          }
+
+          const requestLayout = () => scheduleSoon();
+          // Scoped to this editor: a global event made every instance repaginate
+          // when one table changed.
+          view.dom.addEventListener('cde:request-layout', requestLayout);
+
+          requestAnimationFrame(() => applyLayout());
 
           return {
             update(v, prevState) {
               if (v.state.doc !== prevState.doc) {
+                layoutPasses = 0;
+                failedTableSplits = new Set<number>();
                 schedule();
+              } else if (v.state.selection !== prevState.selection) {
+                const active = layoutActivePage();
+                markActiveSheet(active);
               }
             },
             destroy() {
               cancelAnimationFrame(raf);
+              if (layoutTimer) clearTimeout(layoutTimer);
               ro?.disconnect();
               ro = null;
+              if (typeof document !== 'undefined') {
+                view.dom.removeEventListener('load', schedule, true);
+                view.dom.removeEventListener('transitionend', scheduleSoon, true);
+              }
+              view.dom.removeEventListener('cde:request-layout', requestLayout);
               extension.storage.scheduleRefresh = null;
               extension.storage.requestRefresh = null;
               extension.storage.applyLayoutSync = null;
-              extension.storage.setGapPx = null;
+              extension.storage.invalidateLayout = null;
+              extension.storage.setActivePage = null;
+              extension.storage.setEnabled = null;
             },
           };
         },

@@ -68,8 +68,16 @@ export const ChartNode = Node.create({
 
   addAttributes() {
     return {
-      chartType: { default: 'column' },
-      title: { default: '' },
+      chartType: {
+        default: 'column',
+        parseHTML: (el) => el.getAttribute('data-chart-type') || 'column',
+        renderHTML: (attrs) => ({ 'data-chart-type': attrs.chartType || 'column' }),
+      },
+      title: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-title') || '',
+        renderHTML: (attrs) => ({ 'data-title': attrs.title || '' }),
+      },
       data: {
         default: [
           { label: 'Q1', value: 45 },
@@ -86,11 +94,31 @@ export const ChartNode = Node.create({
         },
         renderHTML: (attrs) => ({ 'data-chart-data': JSON.stringify(attrs.data) }),
       },
-      paletteId: { default: 'blue' },
-      showLegend: { default: true },
-      showLabels: { default: true },
-      width: { default: 720 },
-      height: { default: 420 },
+      paletteId: {
+        default: 'blue',
+        parseHTML: (el) => el.getAttribute('data-palette-id') || 'blue',
+        renderHTML: (attrs) => ({ 'data-palette-id': attrs.paletteId || 'blue' }),
+      },
+      showLegend: {
+        default: true,
+        parseHTML: (el) => el.getAttribute('data-show-legend') !== 'false',
+        renderHTML: (attrs) => ({ 'data-show-legend': String(attrs.showLegend !== false) }),
+      },
+      showLabels: {
+        default: true,
+        parseHTML: (el) => el.getAttribute('data-show-labels') !== 'false',
+        renderHTML: (attrs) => ({ 'data-show-labels': String(attrs.showLabels !== false) }),
+      },
+      width: {
+        default: 720,
+        parseHTML: (el) => Number(el.getAttribute('data-width')) || 720,
+        renderHTML: (attrs) => ({ 'data-width': String(attrs.width || 720) }),
+      },
+      height: {
+        default: 420,
+        parseHTML: (el) => Number(el.getAttribute('data-height')) || 420,
+        renderHTML: (attrs) => ({ 'data-height': String(attrs.height || 420) }),
+      },
     };
   },
 

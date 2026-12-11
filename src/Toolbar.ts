@@ -6,8 +6,8 @@ import { IMAGE_FILTERS } from './utils/imageEffects';
 import {
   changeSelectionCase,
   FONT_SIZE_STEPS,
-  parseFontSizePx,
-  stepFontSizePx,
+  parseFontSizePt,
+  stepFontSizePt,
   type CaseMode,
 } from './pages/textFormat';
 import { sortSelectedBlocks } from './pages/sortBlocks';
@@ -176,10 +176,19 @@ export interface ToolbarOptions {
     setPagination?: (enabled: boolean) => void;
     getHeaderFooter?: () => HeaderFooterConfig;
     setHeaderFooter?: (value: Partial<HeaderFooterConfig>) => void;
+    /** Opens the Word-like in-place header/footer editor. */
+    editHeaderFooter?: (zone?: 'header' | 'footer') => void;
+    closeHeaderFooterEditor?: () => void;
+    isHeaderFooterEditing?: () => boolean;
+    /** Locks/unlocks in-sheet header/footer editing. */
+    setHeaderFooterLocked?: (locked: boolean) => void;
   };
   getRestrictions?: () => DocumentRestrictions;
   setRestrictions?: (restrictions: Partial<DocumentRestrictions>) => void;
   onPrint?: () => void;
+  /** Page-safe image pipeline supplied by DocumentEditor. */
+  insertImageFiles?: (files: File[], atPos?: number) => Promise<boolean>;
+  insertImageSource?: (src: string, alt?: string) => Promise<boolean>;
 }
 
 type TabId = 'home' | 'insert' | 'table' | 'image' | 'layout' | 'options' | 'view';
@@ -217,13 +226,19 @@ const FONT_FAMILIES: ComboOption[] = [
   { label: 'Times New Roman', value: '"Times New Roman", Times, serif', style: 'font-family:"Times New Roman",Times,serif' },
   { label: 'Arial', value: 'Arial, sans-serif', style: 'font-family:Arial,sans-serif' },
   { label: 'Calibri', value: 'Calibri, "Segoe UI", sans-serif', style: 'font-family:Calibri,"Segoe UI",sans-serif' },
+  { label: 'Cambria', value: 'Cambria, Georgia, serif', style: 'font-family:Cambria,Georgia,serif' },
   { label: 'Georgia', value: 'Georgia, serif', style: 'font-family:Georgia,serif' },
+  { label: 'Garamond', value: 'Garamond, "Times New Roman", serif', style: 'font-family:Garamond,"Times New Roman",serif' },
+  { label: 'Verdana', value: 'Verdana, Geneva, sans-serif', style: 'font-family:Verdana,Geneva,sans-serif' },
+  { label: 'Tahoma', value: 'Tahoma, Geneva, sans-serif', style: 'font-family:Tahoma,Geneva,sans-serif' },
+  { label: 'Trebuchet MS', value: '"Trebuchet MS", Arial, sans-serif', style: 'font-family:"Trebuchet MS",Arial,sans-serif' },
   { label: 'Courier New', value: '"Courier New", monospace', style: 'font-family:"Courier New",monospace' },
+  { label: 'Consolas', value: 'Consolas, "Courier New", monospace', style: 'font-family:Consolas,"Courier New",monospace' },
 ];
 
 const FONT_SIZES: ComboOption[] = FONT_SIZE_STEPS.map((size) => ({
   label: String(size),
-  value: `${size}px`,
+  value: `${size}pt`,
 }));
 
 /** Theme palette for font color (Word-like). */
@@ -362,8 +377,13 @@ export class Toolbar {
   private readonly root: HTMLElement;
   private readonly getEditor: () => Editor | null;
   private readonly buttons = new Map<HTMLButtonElement, ToolbarAction>();
-  private readonly onUpdate: () => void;
+  private readonly onUpdate: (props?: {
+    transaction?: { getMeta: (key: string) => unknown };
+  }) => void;
   private readonly onDocPointerDown: (event: PointerEvent) => void;
+  private readonly onTableStateChanged = (): void => {
+    this.syncState();
+  };
   private boundEditor: Editor | null = null;
   private pageCountEl: HTMLElement | null = null;
   private statsEl: HTMLElement | null = null;
@@ -379,6 +399,7 @@ export class Toolbar {
   private findInput: HTMLInputElement | null = null;
   private replaceInput: HTMLInputElement | null = null;
   private findStatusEl: HTMLElement | null = null;
+  private toolbarObserver: ResizeObserver | null = null;
   private findCaseSensitive = false;
   private findMatches: DocumentSearchMatch[] = [];
   private findIndex = -1;
@@ -387,6 +408,8 @@ export class Toolbar {
   private readonly getRestrictionsProp?: () => DocumentRestrictions;
   private readonly setRestrictionsProp?: (restrictions: Partial<DocumentRestrictions>) => void;
   private readonly onPrintProp?: () => void;
+  private readonly insertImageFilesProp?: (files: File[], atPos?: number) => Promise<boolean>;
+  private readonly insertImageSourceProp?: (src: string, alt?: string) => Promise<boolean>;
   private restrictionsBadgeEl: HTMLElement | null = null;
   private activeTab: TabId = 'home';
   private previousTabBeforeImage: TabId = 'home';
@@ -404,6 +427,49 @@ export class Toolbar {
     return r[action] !== false;
   }
 
+  private headerFooterLocked(): boolean {
+    return this.pageLayout?.getHeaderFooter?.().locked === true;
+  }
+
+  private createHeaderFooterEditButton(): HTMLButtonElement {
+    return this.createButton(
+      {
+        title:
+          'Editar el encabezado y el pie directamente en la hoja (también con doble clic sobre ellos)',
+        label: `${lucideSvg(MousePointerClick, 14)}<span class="text-[10px] font-medium">Editar en la hoja</span>`,
+        isActive: () => this.pageLayout?.isHeaderFooterEditing?.() ?? false,
+        isDisabled: () =>
+          !this.isAllowed('allowPageSettings') ||
+          this.headerFooterLocked() ||
+          this.getRestrictionsProp?.().editable === false,
+        run: () => {
+          this.pageLayout?.editHeaderFooter?.('header');
+          this.syncState();
+        },
+      },
+      BTN_TEXT,
+    );
+  }
+
+  private createHeaderFooterLockButton(): HTMLButtonElement {
+    return this.createButton(
+      {
+        title: 'Bloquear o desbloquear la edición del encabezado y pie',
+        label: () =>
+          this.headerFooterLocked()
+            ? `<span class="cde-tb-btn__face text-amber-700">${lucideSvg(Lock, 14)}</span><span class="text-[10px] font-semibold leading-none text-amber-800">Bloqueado</span>`
+            : `<span class="cde-tb-btn__face">${lucideSvg(LockOpen, 14)}</span><span class="text-[10px] font-medium leading-none">Bloquear</span>`,
+        isActive: () => this.headerFooterLocked(),
+        isDisabled: () => !this.isAllowed('allowPageSettings') && !this.headerFooterLocked(),
+        run: () => {
+          this.pageLayout?.setHeaderFooterLocked?.(!this.headerFooterLocked());
+          this.syncState();
+        },
+      },
+      BTN_TEXT,
+    );
+  }
+
   constructor(options: ToolbarOptions) {
     this.getEditor = options.getEditor ?? (() => options.editor ?? null);
     this.documentSearch = options.documentSearch ?? null;
@@ -411,6 +477,8 @@ export class Toolbar {
     this.getRestrictionsProp = options.getRestrictions;
     this.setRestrictionsProp = options.setRestrictions;
     this.onPrintProp = options.onPrint;
+    this.insertImageFilesProp = options.insertImageFiles;
+    this.insertImageSourceProp = options.insertImageSource;
     this.root = document.createElement('div');
     this.root.className =
       'cde-toolbar sticky top-0 z-30 flex w-full flex-col border-b border-ribbon-line bg-ribbon-bg font-ui text-[11px] text-neutral-800 shadow-sm';
@@ -427,11 +495,20 @@ export class Toolbar {
       this.closeCombos();
     };
     document.addEventListener('pointerdown', this.onDocPointerDown, true);
+    document.addEventListener('cde:table-state-changed', this.onTableStateChanged);
 
     this.build(options.documentTitle ?? 'Documento');
     options.container.prepend(this.root);
+    this.syncToolbarHeight();
+    if (typeof ResizeObserver !== 'undefined') {
+      this.toolbarObserver = new ResizeObserver(() => this.syncToolbarHeight());
+      this.toolbarObserver.observe(this.root);
+    }
 
-    this.onUpdate = () => this.syncState();
+    this.onUpdate = (props) => {
+      if (props?.transaction?.getMeta('cdePagePagination')) return;
+      this.syncState();
+    };
     this.notifyEditorChanged();
     this.syncState();
   }
@@ -466,6 +543,9 @@ export class Toolbar {
 
   public destroy(): void {
     document.removeEventListener('pointerdown', this.onDocPointerDown, true);
+    document.removeEventListener('cde:table-state-changed', this.onTableStateChanged);
+    this.toolbarObserver?.disconnect();
+    this.toolbarObserver = null;
     if (this.boundEditor) {
       this.boundEditor.off('selectionUpdate', this.onUpdate);
       this.boundEditor.off('transaction', this.onUpdate);
@@ -519,6 +599,12 @@ export class Toolbar {
     return this.getEditor();
   }
 
+  private syncToolbarHeight(): void {
+    const workspace = this.root.closest<HTMLElement>('.cde-workspace');
+    if (!workspace) return;
+    workspace.style.setProperty('--cde-toolbar-height', `${this.root.offsetHeight}px`);
+  }
+
   private build(documentTitle: string): void {
     this.root.appendChild(this.buildTitleBar(documentTitle));
     this.root.appendChild(this.buildTabList());
@@ -555,6 +641,18 @@ export class Toolbar {
       left.appendChild(this.createButton(action, QAT));
     }
 
+    const mobileToggle = document.createElement('button');
+    mobileToggle.type = 'button';
+    mobileToggle.className = 'cde-mobile-format-toggle';
+    mobileToggle.title = 'Mostrar u ocultar herramientas de formato';
+    mobileToggle.setAttribute('aria-label', 'Mostrar u ocultar herramientas de formato');
+    mobileToggle.innerHTML = `${lucideSvg(Sliders, 15)}<span>Herramientas</span>`;
+    mobileToggle.addEventListener('click', () => {
+      this.root.classList.toggle('is-mobile-expanded');
+      window.setTimeout(() => this.syncToolbarHeight(), 0);
+    });
+    left.appendChild(mobileToggle);
+
     const name = document.createElement('p');
     name.className =
       'm-0 min-w-0 flex-1 truncate px-2 text-center text-xs font-semibold';
@@ -563,10 +661,10 @@ export class Toolbar {
     const right = document.createElement('div');
     right.className = 'flex items-center gap-2';
     this.statsEl = document.createElement('span');
-    this.statsEl.className = 'whitespace-nowrap text-[10px] font-semibold text-white/90';
+    this.statsEl.className = 'cde-toolbar-stats whitespace-nowrap text-[10px] font-semibold text-white/90';
     this.pageCountEl = document.createElement('span');
     this.pageCountEl.className =
-      'whitespace-nowrap text-[10px] font-semibold text-white/90';
+      'cde-toolbar-pages whitespace-nowrap text-[10px] font-semibold text-white/90';
     right.append(this.statsEl, this.pageCountEl);
 
     bar.append(left, name, right);
@@ -758,7 +856,7 @@ export class Toolbar {
     this.fontSizeCombo = this.createCombo({
       title: 'Tamaño',
       options: FONT_SIZES,
-      value: '12px',
+      value: '12pt',
       narrow: true,
       onChange: (value) => {
         this.applyFontSize(value);
@@ -771,14 +869,14 @@ export class Toolbar {
       const editor = ed();
       if (!editor) return;
       const activeCell = this.activeCell();
-      const current = parseFontSizePx(
+      const current = parseFontSizePt(
         activeCell?.fontSize ??
         this.tableAttrs()?.fontSize ??
         (editor.getAttributes('textStyle').fontSize as string | undefined) ??
           this.fontSizeCombo?.getValue(),
       );
-      const next = stepFontSizePx(current, direction);
-      const value = `${next}px`;
+      const next = stepFontSizePt(current, direction);
+      const value = `${next}pt`;
       this.applyFontSize(value);
       this.fontSizeCombo?.setValue(value);
     };
@@ -1446,15 +1544,22 @@ export class Toolbar {
   private async insertImageSrc(url: string): Promise<void> {
     const editor = this.editor();
     if (!editor) return;
+    if (this.insertImageSourceProp) {
+      const inserted = await this.insertImageSourceProp(url);
+      if (inserted) return;
+    }
     const opt = await optimizeImage(url);
     const finalUrl = opt.dataUrl;
 
     const tableStorage = editor.storage?.table as
       | { activeWidget?: { readCellsFromDom: () => void } }
       | undefined;
+    const active = document.activeElement;
     if (
       tableStorage?.activeWidget &&
-      document.activeElement?.closest('.cde-wt__cell')
+      active instanceof Element &&
+      editor.view.dom.contains(active) &&
+      active.closest('.cde-wt__cell')
     ) {
       document.execCommand(
         'insertHTML',
@@ -1465,6 +1570,18 @@ export class Toolbar {
       return;
     }
     editor.chain().focus().setImage({ src: finalUrl }).run();
+  }
+
+  private async insertFiles(files: File[]): Promise<void> {
+    if (files.length === 0) return;
+    if (this.insertImageFilesProp) {
+      const inserted = await this.insertImageFilesProp(files);
+      if (inserted) return;
+    }
+    const first = files[0];
+    if (!first) return;
+    const opt = await optimizeImage(first);
+    await this.insertImageSrc(opt.dataUrl);
   }
 
   private buildInsertPanel(): HTMLElement {
@@ -1518,21 +1635,12 @@ export class Toolbar {
     const fileInput = document.createElement('input');
     fileInput.type = 'file';
     fileInput.accept = 'image/*';
+    fileInput.multiple = true;
     fileInput.className = 'hidden';
     fileInput.addEventListener('change', () => {
-      const file = fileInput.files?.[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        const rawUrl = reader.result as string;
-        openFilerobotModal({
-          src: rawUrl,
-          onSave: (savedUrl) => {
-            this.insertImageSrc(savedUrl);
-          },
-        });
-      };
-      reader.readAsDataURL(file);
+      const files = fileInput.files ? Array.from(fileInput.files) : [];
+      if (files.length === 0) return;
+      void this.insertFiles(files);
       fileInput.value = '';
     });
     mediaBody.appendChild(fileInput);
@@ -1720,7 +1828,7 @@ export class Toolbar {
           caption: 'Encabezado',
           face: lucideSvg(PanelTop, 18),
           large: true,
-          isDisabled: () => !this.isAllowed('allowPageSettings'),
+          isDisabled: () => !this.isAllowed('allowPageSettings') || this.headerFooterLocked(),
           menuClassName: 'cde-tb-menu--list',
           build: (menu) => {
             menu.append(
@@ -1765,7 +1873,7 @@ export class Toolbar {
           caption: 'Pie de pág.',
           face: lucideSvg(PanelBottom, 18),
           large: true,
-          isDisabled: () => !this.isAllowed('allowPageSettings'),
+          isDisabled: () => !this.isAllowed('allowPageSettings') || this.headerFooterLocked(),
           menuClassName: 'cde-tb-menu--list',
           build: (menu) => {
             menu.append(
@@ -1809,7 +1917,7 @@ export class Toolbar {
           caption: 'Núm. de pág.',
           face: lucideSvg(Hash, 18),
           large: true,
-          isDisabled: () => !this.isAllowed('allowPageSettings'),
+          isDisabled: () => !this.isAllowed('allowPageSettings') || this.headerFooterLocked(),
           menuClassName: 'cde-tb-menu--list',
           build: (menu) => {
             menu.append(
@@ -1848,6 +1956,13 @@ export class Toolbar {
                   pageNumberPosition: 'footer-right',
                 });
               }, FileText),
+              this.createMenuItem('Formato: Hoja X de Y', () => {
+                this.pageLayout?.setHeaderFooter?.({
+                  showFooter: true,
+                  pageNumberFormat: 'hoja_x_of_y',
+                  pageNumberPosition: 'footer-right',
+                });
+              }, FileText),
               this.createMenuItem('Quitar números de página', () => {
                 this.pageLayout?.setHeaderFooter?.({
                   pageNumberFormat: 'none',
@@ -1857,7 +1972,13 @@ export class Toolbar {
           },
         }),
       );
-      hfBody.appendChild(hfRow);
+      const hfEditRow = document.createElement('div');
+      hfEditRow.className = 'mt-1 flex flex-wrap items-center gap-1';
+      hfEditRow.append(
+        this.createHeaderFooterEditButton(),
+        this.createHeaderFooterLockButton(),
+      );
+      hfBody.append(hfRow, hfEditRow);
       panel.appendChild(headerFooterSec);
     }
 
@@ -1926,16 +2047,23 @@ export class Toolbar {
   }
 
   private activeTableWidget(): WidgetTableView | null {
+    const editor = this.editor();
     const activeEl = document.activeElement;
-    const tableEl = activeEl?.closest('.cde-wt') as (HTMLElement & { __view?: WidgetTableView }) | null;
-    if (tableEl?.__view) return tableEl.__view;
+    if (editor && activeEl instanceof Element && editor.view.dom.contains(activeEl)) {
+      const tableEl = activeEl.closest('.cde-wt') as
+        | (HTMLElement & { __view?: WidgetTableView })
+        | null;
+      if (tableEl?.__view) return tableEl.__view;
+    }
 
-    const storage = this.editor()?.storage?.table as
+    const storage = editor?.storage?.table as
       | { activeWidget?: WidgetTableView }
       | undefined;
     if (storage?.activeWidget) return storage.activeWidget;
 
-    const selectedTable = document.querySelector('.cde-wt.is-selected, .cde-wt:hover') as (HTMLElement & { __view?: WidgetTableView }) | null;
+    const selectedTable = editor?.view.dom.querySelector(
+      '.cde-wt.is-selected, .cde-wt:hover',
+    ) as (HTMLElement & { __view?: WidgetTableView }) | null;
     return selectedTable?.__view ?? null;
   }
 
@@ -2202,7 +2330,7 @@ export class Toolbar {
     this.tableSizeCombo = this.createCombo({
       title: 'Tamaño de fuente de la tabla',
       options: FONT_SIZES,
-      value: '12px',
+      value: '12pt',
       narrow: true,
       onChange: (value) => {
         ed()?.commands.setTableFontSize(value);
@@ -3429,6 +3557,17 @@ export class Toolbar {
     accessSec.querySelector('[data-section-body]')!.appendChild(accessRow);
     panel.appendChild(accessSec);
 
+    // 1b. Encabezado y pie: edición directa y bloqueo
+    const hfSection = this.createSection('Encabezado y pie');
+    const hfRowOptions = document.createElement('div');
+    hfRowOptions.className = 'flex flex-wrap items-center gap-1';
+    hfRowOptions.append(
+      this.createHeaderFooterEditButton(),
+      this.createHeaderFooterLockButton(),
+    );
+    hfSection.querySelector('[data-section-body]')!.appendChild(hfRowOptions);
+    panel.appendChild(hfSection);
+
     // 2. Restricciones de Contenido
     const contentSec = this.createSection('Restricciones de Contenido');
     const contentRow = document.createElement('div');
@@ -4419,7 +4558,8 @@ export class Toolbar {
 
     const renderSelection = () => {
       const opt = options.options.find((o) => o.value === current);
-      labelEl.textContent = opt?.label ?? '';
+      labelEl.textContent =
+        opt?.label ?? String(current).replace(/^\s*([\d.]+)\s*(pt|px)?$/i, '$1');
       if (opt?.style) labelEl.setAttribute('style', opt.style);
       else labelEl.removeAttribute('style');
       for (const item of menu.querySelectorAll('[data-value]')) {
@@ -4630,14 +4770,11 @@ export class Toolbar {
 
     const rawCellSize = activeCell?.fontSize ?? attrs?.fontSize ?? (ed?.getAttributes('textStyle').fontSize as string | undefined);
     if (rawCellSize) {
-      const px = parseFontSizePx(rawCellSize);
-      const formattedSize = `${px}px`;
-      if (FONT_SIZES.some((s) => s.value === formattedSize)) {
-        this.fontSizeCombo?.setValue(formattedSize);
-        this.tableSizeCombo?.setValue(formattedSize);
-      } else if (FONT_SIZES.some((s) => s.value === rawCellSize)) {
-        this.fontSizeCombo?.setValue(rawCellSize);
-        this.tableSizeCombo?.setValue(rawCellSize);
+      const pt = parseFontSizePt(rawCellSize);
+      if (Number.isFinite(pt) && pt > 0) {
+        const label = Number.isInteger(pt) ? String(pt) : String(Math.round(pt * 10) / 10);
+        this.fontSizeCombo?.setValue(`${label}pt`);
+        this.tableSizeCombo?.setValue(`${label}pt`);
       }
     }
 

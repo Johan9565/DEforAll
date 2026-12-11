@@ -1,0 +1,59 @@
+﻿/**
+ * Demo: réplica de un oficio municipal.
+ * Todas las reglas están limitadas a `body.cde-oficio-demo`; no alteran el
+ * comportamiento por defecto de la librería.
+ */
+
+body.cde-oficio-demo .cde-editor-mount .ProseMirror {
+  font-family: Arial, Helvetica, sans-serif;
+  font-size: 10.5pt;
+  line-height: 1.5;
+  color: #111111;
+}
+
+body.cde-oficio-demo .cde-editor-mount .ProseMirror p {
+  margin: 0 !important;
+}
+
+body.cde-oficio-demo .cde-editor-mount .ProseMirror h2 {
+  margin: 0 !important;
+  font-size: 14pt;
+  line-height: 1.15;
+}
+
+/* The widget table adds a gray outer frame; the oficio uses cell borders only. */
+body.cde-oficio-demo .cde-wt__grid {
+  border: 0 !important;
+  line-height: 1.2;
+}
+
+body.cde-oficio-demo .cde-wt__cell {
+  line-height: 1.2;
+}
+
+body.cde-oficio-demo .cde-virtual-sheet__footer {
+  align-items: flex-end;
+  padding: 0 0 40px;
+  font-family: Arial, Helvetica, sans-serif;
+  font-size: 9px;
+  color: #111111;
+}
+
+body.cde-oficio-demo .cde-virtual-sheet__footer-left {
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+body.cde-oficio-demo .cde-virtual-sheet__footer-center {
+  font-size: 8px;
+  font-weight: 400;
+}
+
+body.cde-oficio-demo .cde-virtual-sheet__footer-right {
+  font-weight: 700;
+}
+
+/* Preview mode keeps the same footer but without the editor chrome. */
+body.cde-oficio-demo.cde-preview-mode .cde-virtual-sheet__footer {
+  padding-bottom: 40px;
+}

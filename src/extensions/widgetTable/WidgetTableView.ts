@@ -1,10 +1,11 @@
 import type { Editor } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { Fragment } from '@tiptap/pm/model';
-import { NodeSelection } from '@tiptap/pm/state';
+import { NodeSelection, type Transaction } from '@tiptap/pm/state';
 import type { NodeView } from '@tiptap/pm/view';
 import type { PageSize } from '../../types';
 import { measurePageMetrics, type PageMetrics } from '../pageMetrics';
+import { mergeSplitTail, planTableSplit, type TableSplitPlan } from '../tablePagination';
 import {
   buildGridMap,
   cloneAttrs,
@@ -59,9 +60,10 @@ export class WidgetTableView implements NodeView {
   private applying = false;
   private focused: { row: number; col: number } | null = null;
   private hasActiveFocus = false;
+  private cellDirty = false;
   private destroyed = false;
   private resizeObserver: ResizeObserver | null = null;
-  private cellInputDebounce: number | null = null;
+  private restoreFocusTimer: number | null = null;
 
   constructor(props: WidgetTableViewProps) {
     this.node = props.node;
@@ -85,21 +87,45 @@ export class WidgetTableView implements NodeView {
     this.dom.append(this.chrome, this.grid, this.handleLayer);
     this.render(this.currentData);
 
+    // Handles are expensive and, on tables that cross pages, used to intercept
+    // clicks on the first/last cell. They are created on hover (and kept while
+    // the table is explicitly selected) so column/row resizing works directly,
+    // without first clicking the "select table" button.
+    this.dom.addEventListener('mouseenter', () => {
+      if (this.destroyed || !this.editor.isEditable || this.hasActiveFocus) return;
+      if (this.handleLayer.childElementCount === 0) {
+        this.layoutHandles(this.currentData);
+      }
+    });
+
+    this.dom.addEventListener('mouseleave', () => {
+      if (!this.destroyed && !this.dom.classList.contains('is-selected')) {
+        this.handleLayer.replaceChildren();
+      }
+    });
+
     window.addEventListener('mouseup', this.onWindowMouseUp);
     document.addEventListener('mousedown', this.onDocMouseDown, true);
 
     if (typeof ResizeObserver !== 'undefined') {
       let resizeTimer = 0;
-      this.resizeObserver = new ResizeObserver(() => {
-        if (!this.destroyed) {
-          this.layoutHandles(this.currentData);
-          window.clearTimeout(resizeTimer);
-          resizeTimer = window.setTimeout(() => {
-            if (!this.destroyed) {
-              this.requestPaginationRefresh();
-            }
-          }, 30);
-        }
+      let lastGridWidth = -1;
+      this.resizeObserver = new ResizeObserver((entries) => {
+        if (this.destroyed) return;
+        const width = Math.round(
+          entries[0]?.contentRect.width ?? this.grid.getBoundingClientRect().width,
+        );
+        // Height changes are content edits and are already handled by the
+        // pagination pass. Reacting to them here created a render→resize→
+        // pagination feedback loop on long tables.
+        if (width === lastGridWidth) return;
+        lastGridWidth = width;
+        window.clearTimeout(resizeTimer);
+        resizeTimer = window.setTimeout(() => {
+          if (!this.destroyed) {
+            this.requestPaginationRefresh();
+          }
+        }, 30);
       });
       this.resizeObserver.observe(this.grid);
     }
@@ -108,13 +134,14 @@ export class WidgetTableView implements NodeView {
   update(node: ProseMirrorNode): boolean {
     if (node.type !== this.node.type) return false;
     this.node = node;
-    if (this.applying) return true;
 
     const nextData = normalizeAttrs(node.attrs as Partial<WidgetTableAttrs>);
     const prevData = this.currentData;
     this.currentData = nextData;
 
-    // If table dimensions changed, re-render
+    // If table dimensions changed, re-render. This must happen even while our
+    // own persist transaction is dispatching (`applying`), because a page split
+    // replaces this node with a shorter slice and the old DOM is now stale.
     const dimChanged =
       nextData.cells.length !== prevData.cells.length ||
       nextData.cells.some((r, i) => r.length !== (prevData.cells[i]?.length ?? 0)) ||
@@ -122,16 +149,12 @@ export class WidgetTableView implements NodeView {
       nextData.withHeaderRow !== prevData.withHeaderRow;
 
     if (dimChanged) {
-      const focus = this.focused;
       this.render(nextData);
-      if (focus && this.hasActiveFocus) {
-        const cell = this.grid.querySelector(
-          `.cde-wt__cell[data-row="${focus.row}"][data-col="${focus.col}"]`,
-        ) as HTMLElement | null;
-        cell?.focus();
-      }
+      this.scheduleRestoreCellFocus();
       return true;
     }
+
+    if (this.applying) return true;
 
     // In-place non-destructive update while editing
     this.updateInPlace(nextData);
@@ -185,9 +208,11 @@ export class WidgetTableView implements NodeView {
         const td = cells[c] as HTMLTableCellElement | undefined;
         if (!td) return;
 
-        // Do not touch innerHTML of currently focused cell to avoid caret reset
+        // Skip the cell only while the user is actively typing in it, so a
+        // debounced persist cannot reset the caret. Any other change (undo,
+        // header sync from another page) must reach the DOM.
         const isCurrentCell = this.focused?.row === r && this.focused?.col === c;
-        if (!isCurrentCell) {
+        if (!isCurrentCell || !this.hasActiveFocus) {
           if (td.innerHTML !== cell.contentHtml) {
             td.innerHTML = cell.contentHtml;
           }
@@ -217,17 +242,24 @@ export class WidgetTableView implements NodeView {
     });
 
     this.requestPaginationRefresh();
-    this.layoutHandles(data);
+    if (this.dom.classList.contains('is-selected') && !this.hasActiveFocus) {
+      this.layoutHandles(data);
+    } else {
+      this.handleLayer.replaceChildren();
+    }
     this.refreshMoveButtons();
+    this.scheduleRestoreCellFocus();
   }
 
   selectNode(): void {
     this.dom.classList.add('is-selected');
+    this.layoutHandles(this.currentData);
   }
 
   deselectNode(): void {
     this.dom.classList.remove('is-selected');
     this.clearCellSelection();
+    this.handleLayer.replaceChildren();
   }
 
   stopEvent(event: Event): boolean {
@@ -274,9 +306,9 @@ export class WidgetTableView implements NodeView {
 
   destroy(): void {
     this.destroyed = true;
-    if (this.cellInputDebounce != null) {
-      window.clearTimeout(this.cellInputDebounce);
-      this.cellInputDebounce = null;
+    if (this.restoreFocusTimer != null) {
+      window.clearTimeout(this.restoreFocusTimer);
+      this.restoreFocusTimer = null;
     }
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
@@ -307,17 +339,206 @@ export class WidgetTableView implements NodeView {
   public persistCurrent(): void {
     const data = this.readCellsFromDom();
     this.persist(data);
+    this.cellDirty = false;
   }
 
   private persist(next: WidgetTableAttrs): void {
     const pos = this.getPos();
     if (pos == null || this.destroyed) return;
     this.applying = true;
-    this.currentData = next;
-    this.editor.view.dispatch(
-      this.editor.state.tr.setNodeMarkup(pos, undefined, next),
-    );
+    const tr = this.editor.state.tr;
+    this.buildAttrsSteps(tr, next);
+    this.editor.view.dispatch(tr);
     this.applying = false;
+    this.scheduleRestoreCellFocus();
+  }
+
+  /**
+   * Append the attrs/group-sync/split steps to a caller transaction. Commands
+   * run inside a chain, where `dispatch` is a no-op and all changes must land in
+   * the shared transaction; dispatching a private transaction there left the
+   * chain applying to a stale document ("mismatched transaction").
+   */
+  public buildAttrsSteps(tr: Transaction, next: WidgetTableAttrs): void {
+    const pos = this.getPos();
+    if (pos == null || this.destroyed) return;
+    this.currentData = next;
+
+    const edits = this.groupSyncEdits(next, pos);
+    const targets = new Map<number, WidgetTableAttrs>();
+    for (const edit of edits) targets.set(edit.pos, edit.attrs);
+    targets.set(pos, next);
+
+    const stored = this.node.attrs as Partial<WidgetTableAttrs>;
+    const widthChanged =
+      JSON.stringify(stored.colWidths ?? []) !== JSON.stringify(next.colWidths);
+    const plans = this.planGroupSplits(targets, widthChanged);
+    if (!widthChanged && plans.length === 1) {
+      const metrics = this.getPageMetrics();
+      if (metrics) {
+        const merged = mergeSplitTail(this.editor.view, plans[0]!, metrics.bodyHeightPx - 12);
+        if (merged) plans[0] = merged;
+      }
+    }
+    const splitPositions = new Set(plans.map((plan) => plan.from));
+
+    const ops: Array<{ pos: number; run: () => void }> = [];
+    targets.forEach((attrs, at) => {
+      if (splitPositions.has(at)) return;
+      ops.push({ pos: at, run: () => tr.setNodeMarkup(at, undefined, attrs) });
+    });
+    for (const plan of plans) {
+      ops.push({
+        pos: plan.from,
+        run: () => tr.replaceWith(plan.from, plan.to, plan.nodes),
+      });
+    }
+    // Apply from the end of the document backwards so earlier positions are
+    // never shifted by a preceding step.
+    ops.sort((a, b) => b.pos - a.pos).forEach((op) => op.run());
+  }
+
+  /**
+   * A width change re-flows every chunk of a split table, not only the one the
+   * user dragged. Measure each chunk with the new widths and plan its split in
+   * the same transaction, so the document never shows an overflowing slice.
+   */
+  private planGroupSplits(
+    targets: Map<number, WidgetTableAttrs>,
+    widthChanged: boolean,
+  ): TableSplitPlan[] {
+    const stage = this.dom.closest('.cde-document-stage');
+    const metrics = this.getPageMetrics();
+    if (!stage || !metrics) return [];
+
+    const sheets = Array.from(
+      stage.querySelectorAll<HTMLElement>('.cde-virtual-sheet'),
+    );
+    const plans: TableSplitPlan[] = [];
+    const restore: Array<{ cols: HTMLTableColElement[]; widths: string[] }> = [];
+
+    for (const [at, attrs] of targets) {
+      if (attrs.cells.length <= 2) continue;
+      const dom = at === this.getPos() ? this.dom : this.nodeDomAt(at);
+      if (!dom) continue;
+
+      const grid = dom.querySelector<HTMLTableElement>('table');
+      if (widthChanged && grid) {
+        const cols = Array.from(grid.querySelectorAll<HTMLTableColElement>('col'));
+        const widths = cols.map((col) => col.style.width);
+        restore.push({ cols, widths });
+        cols.forEach((col, index) => {
+          const width = attrs.colWidths[index];
+          if (width != null) col.style.width = `${width}px`;
+        });
+      }
+
+      const rect = dom.getBoundingClientRect();
+      const sheet = sheets.find((candidate) => {
+        const sheetRect = candidate.getBoundingClientRect();
+        return rect.top >= sheetRect.top - 2 && rect.top <= sheetRect.bottom + 2;
+      });
+      if (!sheet) continue;
+
+      const sheetRect = sheet.getBoundingClientRect();
+      const contentTop = sheetRect.top + metrics.margins.top;
+      const contentBottom = sheetRect.bottom - metrics.margins.bottom;
+      if (rect.bottom <= contentBottom + 1) continue;
+
+      const available = contentBottom - Math.max(rect.top, contentTop);
+      if (available < 120) continue;
+
+      const plan = planTableSplit(this.editor.view, at, available, attrs);
+      if (plan) plans.push(plan);
+    }
+
+    for (const entry of restore) {
+      entry.cols.forEach((col, index) => {
+        col.style.width = entry.widths[index] ?? '';
+      });
+    }
+    return plans;
+  }
+
+  private nodeDomAt(pos: number): HTMLElement | null {
+    try {
+      const dom = this.editor.view.nodeDOM(pos);
+      return dom instanceof HTMLElement ? dom : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Continuation chunks are independent nodes, so properties that describe the
+   * table as a whole (column widths, borders, style, repeated header) must be
+   * copied to the whole group. Otherwise resizing a column on page 2 leaves
+   * page 3 with different widths, and editing a header leaves stale copies.
+   */
+  private groupSyncEdits(
+    next: WidgetTableAttrs,
+    currentPos: number,
+  ): Array<{ pos: number; attrs: WidgetTableAttrs }> {
+    if (!next.tableId) return [];
+
+    const stored = this.node.attrs as Partial<WidgetTableAttrs>;
+    const sharedKeys: Array<keyof WidgetTableAttrs> = [
+      'colWidths',
+      'withHeaderRow',
+      'wrap',
+      'marginRight',
+      'borderStyle',
+      'borderColor',
+      'borderWidth',
+      'backgroundColor',
+      'styleId',
+      'banded',
+      'fontFamily',
+      'fontSize',
+    ];
+    const sharedChanged = sharedKeys.some(
+      (key) => JSON.stringify(stored[key]) !== JSON.stringify(next[key]),
+    );
+    const headerChanged =
+      Boolean(next.withHeaderRow) &&
+      JSON.stringify(stored.cells?.[0] ?? []) !== JSON.stringify(next.cells[0] ?? []);
+    if (!sharedChanged && !headerChanged) return [];
+
+    const widthChanged =
+      JSON.stringify(stored.colWidths ?? []) !== JSON.stringify(next.colWidths);
+    const headerRow = (next.cells[0] ?? []).map((cell) => ({ ...cell }));
+    const headerHeight = next.rowHeights[0] ?? null;
+    const edits: Array<{ pos: number; attrs: WidgetTableAttrs }> = [];
+
+    const { doc } = this.editor.state;
+    let pos = 0;
+    for (let i = 0; i < doc.childCount; i += 1) {
+      const node = doc.child(i);
+      if (
+        node.type.name === 'table' &&
+        (node.attrs as { tableId?: string | null }).tableId === next.tableId &&
+        pos !== currentPos
+      ) {
+        const attrs = normalizeAttrs(node.attrs as Partial<WidgetTableAttrs>);
+        for (const key of sharedKeys) {
+          (attrs as unknown as Record<string, unknown>)[key] = Array.isArray(next[key])
+            ? [...(next[key] as unknown[])]
+            : next[key];
+        }
+        if (headerChanged && attrs.withHeaderRow) {
+          attrs.cells = [headerRow.map((cell) => ({ ...cell })), ...attrs.cells.slice(1)];
+          attrs.rowHeights = [headerHeight, ...attrs.rowHeights.slice(1)];
+        }
+        // Fixed row heights come from the previous column layout; after a
+        // width change the rows must re-flow to their natural height.
+        if (widthChanged) attrs.rowHeights = attrs.rowHeights.map(() => null);
+        edits.push({ pos, attrs });
+      }
+      pos += node.nodeSize;
+    }
+
+    if (widthChanged) next.rowHeights = next.rowHeights.map(() => null);
+    return edits;
   }
 
   private selectThisNode(): void {
@@ -325,6 +546,41 @@ export class WidgetTableView implements NodeView {
     if (pos == null) return;
     const { state, dispatch } = this.editor.view;
     dispatch(state.tr.setSelection(NodeSelection.create(state.doc, pos)));
+  }
+
+  /**
+   * Ribbon commands call `editor.chain().focus()`, which moves the caret to
+   * the outer ProseMirror editor. Put it back in the cell the user was editing
+   * so typing continues inside the table, like in a regular text editor.
+   */
+  private restoreCellFocus(): void {
+    if (this.destroyed || !this.editor.isEditable) return;
+    const storage = this.editor.storage as {
+      table?: { activeWidget?: WidgetTableView | null };
+    };
+    if (storage.table?.activeWidget !== this) return;
+
+    const active = document.activeElement as HTMLElement | null;
+    if (active?.closest('.cde-modal-overlay, .cde-ctx-menu')) return;
+    const activeCell = active?.closest('.cde-wt__cell') as HTMLElement | null;
+    if (activeCell && this.dom.contains(activeCell)) return;
+
+    const focus = this.focused;
+    if (!focus) return;
+    const cell = this.grid.querySelector(
+      `.cde-wt__cell[data-row="${focus.row}"][data-col="${focus.col}"]`,
+    ) as HTMLElement | null;
+    cell?.focus({ preventScroll: true });
+  }
+
+  /** Defer the focus restore so it runs after the ribbon command focuses the editor. */
+  private scheduleRestoreCellFocus(): void {
+    if (this.destroyed) return;
+    if (this.restoreFocusTimer != null) window.clearTimeout(this.restoreFocusTimer);
+    this.restoreFocusTimer = window.setTimeout(() => {
+      this.restoreFocusTimer = null;
+      this.restoreCellFocus();
+    }, 0);
   }
 
   public applyFontToSelection(
@@ -498,7 +754,15 @@ export class WidgetTableView implements NodeView {
       ({ row, col }) => col < (data.cells[row]?.length ?? 0),
     );
     this.paintCellSelection();
-    this.layoutHandles(data);
+    if (
+      !this.hasActiveFocus &&
+      this.editor.isEditable &&
+      this.dom.classList.contains('is-selected')
+    ) {
+      this.layoutHandles(data);
+    } else {
+      this.handleLayer.replaceChildren();
+    }
     this.refreshMoveButtons();
   }
 
@@ -513,6 +777,15 @@ export class WidgetTableView implements NodeView {
 
     const rows = Array.from(this.grid.querySelectorAll('tr'));
     if (rows.length === 0) return;
+
+    // Long tables (the municipal stress annex has 60 rows) get one handle per
+    // column/row boundary instead of one per cell. The per-cell layout is kept
+    // for short tables, where merged-cell precision matters.
+    if (rows.length > 20) {
+      this.layoutBoundaryHandles(data, gridRect, domRect, rows, gridWidth, gridHeight);
+      this.layoutMarginHandle(data, gridWidth, gridHeight);
+      return;
+    }
 
     const gridMap = buildGridMap(data.cells);
 
@@ -536,7 +809,7 @@ export class WidgetTableView implements NodeView {
           leftHandle.className = 'cde-wt__col-handle';
           leftHandle.title = 'Arrastrar para cambiar el ancho';
           leftHandle.style.left = `${cellX}px`;
-          leftHandle.style.top = '0px';
+          leftHandle.style.top = `${cellY}px`;
           leftHandle.style.height = `${gridHeight}px`;
           leftHandle.addEventListener('mousedown', (e) => this.startLeftColResize(e, data));
           this.handleLayer.appendChild(leftHandle);
@@ -576,21 +849,84 @@ export class WidgetTableView implements NodeView {
       });
     });
 
-    // Spacing / Margin handle on right edge (strictly bounded within page content width)
+    this.layoutMarginHandle(data, gridWidth, gridHeight);
+  }
+
+  private layoutBoundaryHandles(
+    data: WidgetTableAttrs,
+    gridRect: DOMRect,
+    domRect: DOMRect,
+    rows: HTMLTableRowElement[],
+    gridWidth: number,
+    gridHeight: number,
+  ): void {
+    const gridTop = Math.round(gridRect.top - domRect.top);
+    const gridLeft = Math.round(gridRect.left - domRect.left);
+    const firstCells = Array.from(
+      rows[0]?.querySelectorAll<HTMLElement>('th, td') ?? [],
+    );
+
+    const leftHandle = document.createElement('div');
+    leftHandle.className = 'cde-wt__col-handle';
+    leftHandle.title = 'Arrastrar para cambiar el ancho';
+    leftHandle.style.left = `${gridLeft}px`;
+    leftHandle.style.top = `${gridTop}px`;
+    leftHandle.style.height = `${gridHeight}px`;
+    leftHandle.addEventListener('mousedown', (e) => this.startLeftColResize(e, data));
+    this.handleLayer.appendChild(leftHandle);
+
+    firstCells.forEach((cellEl, fallbackIndex) => {
+      const cellRect = cellEl.getBoundingClientRect();
+      if (cellRect.width === 0) return;
+      const right = Math.round(cellRect.right - domRect.left);
+      const colIndex = Number(cellEl.dataset.col ?? fallbackIndex);
+      const handle = document.createElement('div');
+      handle.className = 'cde-wt__col-handle';
+      handle.title = 'Arrastrar para cambiar el ancho';
+      handle.style.left = `${right}px`;
+      handle.style.top = `${gridTop}px`;
+      handle.style.height = `${gridHeight}px`;
+      handle.addEventListener('mousedown', (e) =>
+        this.startColResize(e, colIndex, right, gridTop, gridHeight, data),
+      );
+      this.handleLayer.appendChild(handle);
+    });
+
+    rows.forEach((tr, rowIndex) => {
+      const rowRect = tr.getBoundingClientRect();
+      if (rowRect.height === 0) return;
+      const bottom = Math.round(rowRect.bottom - domRect.top);
+      const handle = document.createElement('div');
+      handle.className = 'cde-wt__row-handle';
+      handle.title = 'Arrastrar para cambiar el alto';
+      handle.style.top = `${bottom}px`;
+      handle.style.left = `${gridLeft}px`;
+      handle.style.width = `${Math.max(20, gridWidth)}px`;
+      handle.addEventListener('mousedown', (e) =>
+        this.startRowResize(e, rowIndex, bottom, gridLeft, gridWidth, data),
+      );
+      this.handleLayer.appendChild(handle);
+    });
+  }
+
+  private layoutMarginHandle(
+    data: WidgetTableAttrs,
+    gridWidth: number,
+    gridHeight: number,
+  ): void {
     const canvas = this.canvasWidth();
     const available = Math.max(0, canvas - gridWidth);
     const m = Math.min(data.marginRight ?? 16, available);
 
-    if (available > 4) {
-      const marginHandle = document.createElement('div');
-      marginHandle.className = 'cde-wt__margin-handle';
-      marginHandle.title = 'Arrastrar para separar tablas. Clic para escribir texto en este espacio.';
-      marginHandle.style.left = `${gridWidth}px`;
-      marginHandle.style.width = `${Math.min(available, Math.max(14, m))}px`;
-      marginHandle.style.height = `${gridHeight}px`;
-      marginHandle.addEventListener('mousedown', (e) => this.handleMarginClickOrDrag(e, data));
-      this.handleLayer.appendChild(marginHandle);
-    }
+    if (available <= 4) return;
+    const marginHandle = document.createElement('div');
+    marginHandle.className = 'cde-wt__margin-handle';
+    marginHandle.title = 'Arrastrar para separar tablas. Clic para escribir texto en este espacio.';
+    marginHandle.style.left = `${gridWidth}px`;
+    marginHandle.style.width = `${Math.min(available, Math.max(14, m))}px`;
+    marginHandle.style.height = `${gridHeight}px`;
+    marginHandle.addEventListener('mousedown', (e) => this.handleMarginClickOrDrag(e, data));
+    this.handleLayer.appendChild(marginHandle);
   }
 
   private handleMarginClickOrDrag(event: MouseEvent, snapshot: WidgetTableAttrs): void {
@@ -682,6 +1018,9 @@ export class WidgetTableView implements NodeView {
     const startX = event.clientX;
     const startW = snapshot.colWidths[0] ?? MIN_COL_WIDTH;
     const cols = this.grid.querySelectorAll('col');
+    const neighbor = snapshot.colWidths.length > 1 ? 1 : -1;
+    const neighborW = neighbor >= 0 ? snapshot.colWidths[neighbor] ?? MIN_COL_WIDTH : 0;
+    const pairTotal = startW + neighborW;
     const canvas = this.canvasWidth();
     let current = startW;
 
@@ -700,20 +1039,26 @@ export class WidgetTableView implements NodeView {
     const onMove = (e: MouseEvent): void => {
       const deltaX = e.clientX - startX;
       const others = snapshot.colWidths.reduce(
-        (sum, w, i) => (i === 0 ? sum : sum + w),
+        (sum, w, i) => (i === 0 || i === neighbor ? sum : sum + w),
         0,
       );
-      const isWrapped = snapshot.wrap === 'left' || snapshot.wrap === 'right';
-      const m = isWrapped ? (snapshot.marginRight ?? 16) : 0;
-      const max = Math.max(MIN_COL_WIDTH, canvas - others - m);
+      const max = neighbor >= 0
+        ? pairTotal - MIN_COL_WIDTH
+        : Math.max(MIN_COL_WIDTH, canvas - others);
       current = Math.max(MIN_COL_WIDTH, Math.min(max, Math.round(startW - deltaX)));
       const colEl = cols[0] as HTMLElement | undefined;
       if (colEl) colEl.style.width = `${current}px`;
-      const widths = snapshot.colWidths.map((w, i) => (i === 0 ? current : w));
+      const neighborCurrent = neighbor >= 0 ? pairTotal - current : 0;
+      if (neighbor >= 0) {
+        const neighborEl = cols[neighbor] as HTMLElement | undefined;
+        if (neighborEl) neighborEl.style.width = `${neighborCurrent}px`;
+      }
+      const widths = snapshot.colWidths.map((w, i) =>
+        i === 0 ? current : i === neighbor ? neighborCurrent : w,
+      );
       const total = widths.reduce((s, w) => s + w, 0);
       this.grid.style.width = `${total}px`;
       this.dom.style.width = `${total}px`;
-      guide.style.left = `${startW - current}px`;
       badge.textContent = `${current} px`;
     };
 
@@ -723,8 +1068,10 @@ export class WidgetTableView implements NodeView {
       guide.remove();
       const next = cloneAttrs(snapshot);
       next.colWidths[0] = current;
+      if (neighbor >= 0) next.colWidths[neighbor] = pairTotal - current;
       next.cells.forEach((row) => {
         if (row[0]) delete row[0].width;
+        if (neighbor >= 0 && row[neighbor]) delete row[neighbor]!.width;
       });
       this.persist(next);
       this.layoutHandles(next);
@@ -756,6 +1103,17 @@ export class WidgetTableView implements NodeView {
     const cols = this.grid.querySelectorAll('col');
     let current = startW;
 
+    // Resize against the next column (or the previous one for the last
+    // boundary). Keeping the total width constant is what makes a full-width
+    // table actually resizable instead of clamping every drag to 0 px.
+    const neighbor = colIndex + 1 < snapshot.colWidths.length
+      ? colIndex + 1
+      : colIndex - 1;
+    const neighborW = neighbor >= 0 ? snapshot.colWidths[neighbor] ?? MIN_COL_WIDTH : 0;
+    const pairTotal = startW + neighborW;
+    let neighborCurrent = neighborW;
+    const isLastColumn = colIndex === snapshot.colWidths.length - 1;
+
     const guide = document.createElement('div');
     guide.className = 'cde-wt__guide cde-wt__guide--col';
     guide.style.left = `${initialRight}px`;
@@ -770,19 +1128,31 @@ export class WidgetTableView implements NodeView {
 
     const onMove = (e: MouseEvent): void => {
       const deltaX = Math.round(e.clientX - startX);
-      const others = snapshot.colWidths.reduce(
-        (sum, w, i) => (i === colIndex ? sum : sum + w),
-        0,
-      );
-      const isWrapped = snapshot.wrap === 'left' || snapshot.wrap === 'right';
-      const m = isWrapped ? (snapshot.marginRight ?? 16) : 0;
-      const max = Math.max(MIN_COL_WIDTH, canvas - others - m);
-      current = Math.max(MIN_COL_WIDTH, Math.min(max, startW + deltaX));
+      if (!isLastColumn && neighbor >= 0) {
+        const max = pairTotal - MIN_COL_WIDTH;
+        current = Math.max(MIN_COL_WIDTH, Math.min(max, startW + deltaX));
+        neighborCurrent = pairTotal - current;
+      } else {
+        const others = snapshot.colWidths.reduce(
+          (sum, w, i) => (i === colIndex ? sum : sum + w),
+          0,
+        );
+        const isWrapped = snapshot.wrap === 'left' || snapshot.wrap === 'right';
+        const m = isWrapped ? (snapshot.marginRight ?? 16) : 0;
+        const max = Math.max(MIN_COL_WIDTH, canvas - others - m);
+        current = Math.max(MIN_COL_WIDTH, Math.min(max, startW + deltaX));
+      }
 
       const colEl = cols[colIndex] as HTMLElement | undefined;
       if (colEl) colEl.style.width = `${current}px`;
+      if (!isLastColumn && neighbor >= 0) {
+        const neighborEl = cols[neighbor] as HTMLElement | undefined;
+        if (neighborEl) neighborEl.style.width = `${neighborCurrent}px`;
+      }
 
-      const widths = snapshot.colWidths.map((w, i) => (i === colIndex ? current : w));
+      const widths = snapshot.colWidths.map((w, i) =>
+        i === colIndex ? current : i === neighbor ? neighborCurrent : w,
+      );
       const total = widths.reduce((s, w) => s + w, 0);
       this.grid.style.width = `${total}px`;
       this.dom.style.width = `${total}px`;
@@ -797,9 +1167,11 @@ export class WidgetTableView implements NodeView {
       guide.remove();
       const next = cloneAttrs(snapshot);
       next.colWidths[colIndex] = current;
+      if (!isLastColumn && neighbor >= 0) next.colWidths[neighbor] = neighborCurrent;
       next.cells.forEach((row) => {
         const cell = row[colIndex];
         if (cell) delete cell.width;
+        if (neighbor >= 0 && row[neighbor]) delete row[neighbor]!.width;
       });
       this.persist(next);
       this.layoutHandles(next);
@@ -907,6 +1279,8 @@ export class WidgetTableView implements NodeView {
     this.clearCellSelection();
     this.releaseActiveWidget();
     this.dom.classList.remove('is-selected');
+    this.handleLayer.replaceChildren();
+    this.notifyTableState();
   };
 
   private releaseActiveWidget(): void {
@@ -1007,9 +1381,17 @@ export class WidgetTableView implements NodeView {
     return this.selectedCells.length > 1 ? [...this.selectedCells] : [];
   }
 
+  /** Let the ribbon re-evaluate its table controls when the cell focus changes. */
+  private notifyTableState(): void {
+    this.dom.dispatchEvent(
+      new CustomEvent('cde:table-state-changed', { bubbles: true }),
+    );
+  }
+
   private onCellFocus(row: number, col: number): void {
     this.focused = { row, col };
     this.hasActiveFocus = true;
+    this.cellDirty = false;
     const storage = this.editor.storage as {
       table?: { row: number; col: number; selectedCells?: Array<{ row: number; col: number }>; activeWidget?: WidgetTableView };
     };
@@ -1019,21 +1401,42 @@ export class WidgetTableView implements NodeView {
       selectedCells: this.selectedCells.length > 0 ? this.selectedCells : [{ row, col }],
       activeWidget: this,
     };
+    this.notifyTableState();
+
+    // A table cell is its own contenteditable root, so ProseMirror's selection
+    // does not move when the user clicks it. Keep the active sheet/ruler in
+    // sync with the page that actually contains the focused table.
+    const pageStorage = this.editor.storage.pagePagination as
+      | { setActivePage?: (index: number) => void; activePage?: number }
+      | undefined;
+    if (pageStorage?.setActivePage) {
+      const rect = this.grid.getBoundingClientRect();
+      const stage = this.editor.view.dom.closest('.cde-document-stage');
+      const sheets = Array.from(
+        stage?.querySelectorAll<HTMLElement>('.cde-virtual-sheet') ?? [],
+      );
+      const index = sheets.findIndex((sheet) => {
+        const sheetRect = sheet.getBoundingClientRect();
+        return rect.top >= sheetRect.top - 2 && rect.top <= sheetRect.bottom + 2;
+      });
+      if (index >= 0 && pageStorage.activePage !== index) {
+        pageStorage.setActivePage(index);
+        if (!this.editor.isDestroyed) {
+          this.editor.view.dom.dispatchEvent(
+            new CustomEvent('cde:active-page-changed', { bubbles: true }),
+          );
+        }
+      }
+    }
   }
 
   private onCellInput(row: number, col: number, td: HTMLElement): void {
     if (this.currentData.cells[row]?.[col]) {
       this.currentData.cells[row]![col]!.contentHtml = td.innerHTML;
     }
-    if (this.cellInputDebounce != null) {
-      window.clearTimeout(this.cellInputDebounce);
-    }
-    this.cellInputDebounce = window.setTimeout(() => {
-      this.cellInputDebounce = null;
-      if (!this.destroyed) {
-        this.persistCurrent();
-      }
-    }, 250);
+    // The DOM is the source of truth while the cell is being edited; commit on
+    // blur so a table split can be part of the same undo step as the edit.
+    this.cellDirty = true;
   }
 
   private onCellPaste(
@@ -1085,10 +1488,17 @@ export class WidgetTableView implements NodeView {
   }
 
   private onCellBlur(): void {
-    if (this.cellInputDebounce != null) {
-      window.clearTimeout(this.cellInputDebounce);
-      this.cellInputDebounce = null;
-    }
+    this.hasActiveFocus = false;
+    this.notifyTableState();
+    // A split/render replaces the cell DOM while a transaction is being
+    // dispatched; blurring those old cells must not dispatch another
+    // transaction (ProseMirror would see a mismatched starting document).
+    if (this.applying) return;
+    // Focus changes between cells (very common while selecting across sheets)
+    // used to persist an identical table and request a full layout, rebuilding
+    // every virtual sheet and header/footer on each click. Only persist when
+    // the cell content really changed.
+    if (!this.cellDirty) return;
     let data = this.readCellsFromDom();
     const hasFormula = data.cells.some((r) => r.some((c) => c.contentHtml.replace(/<[^>]+>/g, '').trim().startsWith('=')));
     if (hasFormula) {
@@ -1096,8 +1506,16 @@ export class WidgetTableView implements NodeView {
       this.currentData = data;
       this.updateInPlace(data);
     }
-    this.hasActiveFocus = false;
     this.persist(data);
+    this.cellDirty = false;
+    window.setTimeout(() => {
+      if (this.editor.isDestroyed) return;
+      // Bubbles to this editor's ProseMirror root only; a window-level event
+      // repaginated every editor on the page.
+      this.editor.view.dom.dispatchEvent(
+        new CustomEvent('cde:request-layout', { bubbles: true }),
+      );
+    }, 30);
     // The cell selection is deliberately kept: losing focus to the ribbon, the
     // context menu or `chain().focus()` must not shrink what a command sees.
     // onDocMouseDown clears it when the user really clicks outside the table.
@@ -1223,7 +1641,20 @@ export class WidgetTableView implements NodeView {
       this.moveByBlock('down');
     });
 
-    bar.append(up, down);
+    const resize = document.createElement('button');
+    resize.type = 'button';
+    resize.className = 'cde-wt__btn';
+    resize.dataset.resize = 'true';
+    resize.title = 'Seleccionar tabla para redimensionar columnas y filas';
+    resize.textContent = '↔';
+    resize.addEventListener('mousedown', (e) => e.preventDefault());
+    resize.addEventListener('click', (e) => {
+      e.preventDefault();
+      this.selectThisNode();
+      this.layoutHandles(this.currentData);
+    });
+
+    bar.append(up, down, resize);
     return bar;
   }
 

@@ -3,6 +3,13 @@ import type { EditorView } from '@tiptap/pm/view';
 import type { PageMetrics } from './pageMetrics';
 import type { HeaderFooterConfig } from '../types';
 
+/**
+ * @internal
+ * Renders the background sheets and the header/footer overlay. The legacy
+ * `collectMeasuredUnits`/`layoutVirtualPages` measurements below are kept for
+ * reference only; the active engine is `paginationEngine.ts`.
+ */
+
 export interface VirtualBreak {
   pos: number;
   fillHeight: number;
@@ -204,12 +211,66 @@ function formatPageNum(format: string | undefined, current: number, total: numbe
       return String(current);
     case 'page_x_of_y':
       return `Página ${current} de ${total}`;
+    case 'hoja_x_of_y':
+      return `Hoja ${current} de ${total}`;
+    case 'hoja_x':
+      return `Hoja ${current}`;
     case 'none':
       return '';
     case 'page_x':
     default:
       return `Página ${current}`;
   }
+}
+
+function applyHfImageSize(
+  img: HTMLImageElement,
+  width: number | string | undefined,
+  height: number | string | undefined,
+): void {
+  if (width != null && width !== '') {
+    img.style.width = typeof width === 'number' ? `${width}px` : width;
+  }
+  if (height != null && height !== '') {
+    img.style.height = typeof height === 'number' ? `${height}px` : height;
+  }
+}
+
+function shortHash(value: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function headerFooterSignature(config?: HeaderFooterConfig): string {
+  if (!config) return 'none';
+  const image = (src?: string) => (src ? shortHash(src) : '');
+  return JSON.stringify([
+    config.showHeader,
+    config.headerLeft,
+    config.headerCenter,
+    config.headerRight,
+    config.headerLine,
+    image(config.headerImage),
+    config.headerImageWidth,
+    config.headerImageHeight,
+    config.headerImageAlign,
+    config.showFooter,
+    config.footerLeft,
+    config.footerCenter,
+    config.footerRight,
+    config.footerLine,
+    image(config.footerImage),
+    config.footerImageWidth,
+    config.footerImageHeight,
+    config.footerImageAlign,
+    config.pageNumberFormat,
+    config.pageNumberPosition,
+    config.differentFirstPage,
+  ]);
 }
 
 export function syncVirtualSheets(
@@ -229,8 +290,6 @@ export function syncVirtualSheets(
     stageEl.insertBefore(sheetsRoot, stageEl.firstChild);
   }
 
-  sheetsRoot.replaceChildren();
-
   // ── Capa 2: overlay de encabezados y pies (z-index superior al contenido) ─
   let hfOverlay = stageEl.querySelector<HTMLElement>('.cde-virtual-hf-overlay');
 
@@ -241,7 +300,36 @@ export function syncVirtualSheets(
     stageEl.appendChild(hfOverlay);
   }
 
-  hfOverlay.replaceChildren();
+  // While the header/footer is being edited in place we must not destroy the
+  // live contenteditable DOM. Page metrics cannot change in that mode, so the
+  // existing overlay stays valid and is only repositioned below.
+  const inlineEditing = Boolean(stageEl.dataset.hfEditing);
+
+  const metricsList = Array.from({ length: pageCount }, (_, i) =>
+    typeof metricsResolver === 'function' ? metricsResolver(i) : metricsResolver,
+  );
+  const metricsKey = metricsList
+    .map(
+      (m) =>
+        `${m.pageSize}|${m.orientation}|${m.pageWidthPx}x${m.pageHeightPx}|${m.margins.top},${m.margins.right},${m.margins.bottom},${m.margins.left}`,
+    )
+    .join(';');
+  const signature = `${pageCount}|${gapPx}|${metricsKey}|${headerFooterSignature(headerFooter)}`;
+
+  // Cell focus/blur and selection changes request a layout even when nothing
+  // geometric changed. Rebuilding 50 sheets + 100 header/footer nodes in that
+  // case made the canvas blink. Reuse the existing DOM when the signature is
+  // identical and the page count still matches.
+  if (
+    !inlineEditing &&
+    stageEl.dataset.virtualSheetsSignature === signature &&
+    sheetsRoot.childElementCount === pageCount
+  ) {
+    return;
+  }
+
+  sheetsRoot.replaceChildren();
+  if (!inlineEditing) hfOverlay.replaceChildren();
 
   let totalHeight = 0;
   let maxWidth = 0;
@@ -251,12 +339,14 @@ export function syncVirtualSheets(
   let sheetTop = 0;
 
   for (let i = 0; i < pageCount; i += 1) {
-    const m = typeof metricsResolver === 'function' ? metricsResolver(i) : metricsResolver;
+    const m = metricsList[i]!;
     maxWidth = Math.max(maxWidth, m.pageWidthPx);
 
     // ── Hoja de fondo ────────────────────────────────────────────────────────
     const sheet = document.createElement('div');
     sheet.className = `cde-virtual-sheet cde-virtual-sheet--${m.pageSize} cde-virtual-sheet--${m.orientation}`;
+    sheet.dataset.pageNumber = String(i + 1);
+    sheet.dataset.pageIndex = String(i);
     sheet.style.height = `${m.pageHeightPx}px`;
     sheet.style.width = `${m.pageWidthPx}px`;
     sheet.style.marginLeft = 'auto';
@@ -280,98 +370,188 @@ export function syncVirtualSheets(
     const isFirstPage = i === 0;
     const skipFirst = Boolean(headerFooter?.differentFirstPage && isFirstPage);
 
-    // ── Encabezado (Encabezado) ──────────────────────────────────────────────
-    if (headerFooter?.showHeader && !skipFirst) {
-      const headerEl = document.createElement('div');
-      headerEl.className = 'cde-virtual-sheet__header';
-      if (headerFooter.headerLine) headerEl.classList.add('has-line');
+    if (!inlineEditing) {
+      // ── Encabezado ───────────────────────────────────────────────────────────
+      if (headerFooter?.showHeader && !skipFirst) {
+        const headerEl = document.createElement('div');
+        headerEl.className = 'cde-virtual-sheet__header';
+        headerEl.dataset.hfZone = 'header';
+        headerEl.dataset.pageIndex = String(i);
+        headerEl.title = 'Doble clic para editar el encabezado';
+        if (headerFooter.headerLine) headerEl.classList.add('has-line');
+        if (headerFooter.headerImage) {
+          headerEl.classList.add(
+            'has-image',
+            `has-image--${headerFooter.headerImageAlign ?? 'left'}`,
+          );
+          const img = document.createElement('img');
+          img.className = 'cde-virtual-sheet__header-image';
+          img.src = headerFooter.headerImage;
+          img.alt = headerFooter.headerImageAlt ?? '';
+          img.draggable = false;
+          applyHfImageSize(
+            img,
+            headerFooter.headerImageWidth,
+            headerFooter.headerImageHeight,
+          );
+          headerEl.appendChild(img);
+        }
 
-      // Posicionamiento absoluto dentro del overlay usando métricas reales
-      headerEl.style.top = `${sheetTop}px`;
-      headerEl.style.height = `${mg.top}px`;
-      // La hoja está centrada; offset desde el borde del stage:
-      // left del overlay = (stageWidth - pageWidth) / 2 + mg.left
-      // Usamos la custom property --cde-sheet-offset-left (px desde borde stage)
-      // que calcularemos tras conocer maxWidth. Por ahora almacenamos como
-      // data attributes y re-aplicamos al final.
-      headerEl.dataset.mleft = String(mg.left);
-      headerEl.dataset.mright = String(mg.right);
-      headerEl.dataset.pageWidth = String(m.pageWidthPx);
+        // Posicionamiento absoluto dentro del overlay usando métricas reales.
+        // Los data-* se conservan para poder recolocar el overlay sin recrearlo
+        // mientras se edita el encabezado/pie en el lugar.
+        headerEl.style.top = `${sheetTop}px`;
+        headerEl.style.height = `${mg.top}px`;
+        headerEl.dataset.mleft = String(mg.left);
+        headerEl.dataset.mright = String(mg.right);
+        headerEl.dataset.pageWidth = String(m.pageWidthPx);
 
-      const left = document.createElement('span');
-      left.className = 'cde-virtual-sheet__header-left';
-      left.textContent = headerFooter.headerLeft ?? '';
+        const left = document.createElement('span');
+        left.className = 'cde-virtual-sheet__header-left';
+        left.dataset.hfSlot = 'left';
+        left.textContent = headerFooter.headerLeft ?? '';
 
-      const center = document.createElement('span');
-      center.className = 'cde-virtual-sheet__header-center';
-      center.textContent = headerFooter.headerCenter ?? '';
+        const center = document.createElement('span');
+        center.className = 'cde-virtual-sheet__header-center';
+        center.dataset.hfSlot = 'center';
+        center.textContent = headerFooter.headerCenter ?? '';
 
-      const right = document.createElement('span');
-      right.className = 'cde-virtual-sheet__header-right';
-      right.textContent = headerFooter.headerRight ?? '';
+        const right = document.createElement('span');
+        right.className = 'cde-virtual-sheet__header-right';
+        right.dataset.hfSlot = 'right';
+        right.textContent = headerFooter.headerRight ?? '';
 
-      if (headerFooter.pageNumberPosition?.startsWith('header-')) {
-        const pgText = formatPageNum(headerFooter.pageNumberFormat, i + 1, pageCount);
-        if (headerFooter.pageNumberPosition === 'header-left') left.textContent = pgText;
-        else if (headerFooter.pageNumberPosition === 'header-center') center.textContent = pgText;
-        else if (headerFooter.pageNumberPosition === 'header-right') right.textContent = pgText;
+        if (headerFooter.pageNumberPosition?.startsWith('header-')) {
+          const pgText = formatPageNum(headerFooter.pageNumberFormat, i + 1, pageCount);
+          if (headerFooter.pageNumberPosition === 'header-left') {
+            left.textContent = pgText;
+            left.dataset.hfStatic = 'page';
+          } else if (headerFooter.pageNumberPosition === 'header-center') {
+            center.textContent = pgText;
+            center.dataset.hfStatic = 'page';
+          } else if (headerFooter.pageNumberPosition === 'header-right') {
+            right.textContent = pgText;
+            right.dataset.hfStatic = 'page';
+          }
+        }
+
+        headerEl.append(left, center, right);
+        hfOverlay.appendChild(headerEl);
+      } else if (headerFooter && !skipFirst && !headerFooter.showHeader) {
+        // Zona sensible: doble clic para crear el encabezado (como en Word).
+        const hot = document.createElement('div');
+        hot.className = 'cde-hf-hotzone cde-hf-hotzone--header';
+        hot.dataset.hfHotzone = 'header';
+        hot.dataset.pageIndex = String(i);
+        hot.style.top = `${sheetTop}px`;
+        hot.style.height = `${mg.top}px`;
+        hot.dataset.mleft = String(mg.left);
+        hot.dataset.mright = String(mg.right);
+        hot.dataset.pageWidth = String(m.pageWidthPx);
+        const label = document.createElement('span');
+        label.className = 'cde-hf-hotzone__label';
+        label.textContent = 'Doble clic para añadir encabezado';
+        hot.appendChild(label);
+        hfOverlay.appendChild(hot);
       }
 
-      headerEl.append(left, center, right);
-      hfOverlay.appendChild(headerEl);
-    }
+      // ── Pie de página ────────────────────────────────────────────────────────
+      if (headerFooter?.showFooter && !skipFirst) {
+        const footerEl = document.createElement('div');
+        footerEl.className = 'cde-virtual-sheet__footer';
+        footerEl.dataset.hfZone = 'footer';
+        footerEl.dataset.pageIndex = String(i);
+        footerEl.title = 'Doble clic para editar el pie de página';
+        if (headerFooter.footerLine) footerEl.classList.add('has-line');
+        if (headerFooter.footerImage) {
+          footerEl.classList.add(
+            'has-image',
+            `has-image--${headerFooter.footerImageAlign ?? 'left'}`,
+          );
+          const img = document.createElement('img');
+          img.className = 'cde-virtual-sheet__footer-image';
+          img.src = headerFooter.footerImage;
+          img.alt = headerFooter.footerImageAlt ?? '';
+          img.draggable = false;
+          applyHfImageSize(
+            img,
+            headerFooter.footerImageWidth,
+            headerFooter.footerImageHeight,
+          );
+          footerEl.appendChild(img);
+        }
 
-    // ── Pie de página (Pie de página) ────────────────────────────────────────
-    if (headerFooter?.showFooter && !skipFirst) {
-      const footerEl = document.createElement('div');
-      footerEl.className = 'cde-virtual-sheet__footer';
-      if (headerFooter.footerLine) footerEl.classList.add('has-line');
+        // El pie ocupa la zona inferior de la página (desde pageHeight - mg.bottom)
+        footerEl.style.top = `${sheetTop + m.pageHeightPx - mg.bottom}px`;
+        footerEl.style.height = `${mg.bottom}px`;
+        footerEl.dataset.mleft = String(mg.left);
+        footerEl.dataset.mright = String(mg.right);
+        footerEl.dataset.pageWidth = String(m.pageWidthPx);
 
-      // El pie ocupa la zona inferior de la página (desde pageHeight - mg.bottom)
-      footerEl.style.top = `${sheetTop + m.pageHeightPx - mg.bottom}px`;
-      footerEl.style.height = `${mg.bottom}px`;
-      footerEl.dataset.mleft = String(mg.left);
-      footerEl.dataset.mright = String(mg.right);
-      footerEl.dataset.pageWidth = String(m.pageWidthPx);
+        const left = document.createElement('span');
+        left.className = 'cde-virtual-sheet__footer-left';
+        left.dataset.hfSlot = 'left';
+        left.textContent = headerFooter.footerLeft ?? '';
 
-      const left = document.createElement('span');
-      left.className = 'cde-virtual-sheet__footer-left';
-      left.textContent = headerFooter.footerLeft ?? '';
+        const center = document.createElement('span');
+        center.className = 'cde-virtual-sheet__footer-center';
+        center.dataset.hfSlot = 'center';
+        center.textContent = headerFooter.footerCenter ?? '';
 
-      const center = document.createElement('span');
-      center.className = 'cde-virtual-sheet__footer-center';
-      center.textContent = headerFooter.footerCenter ?? '';
+        const right = document.createElement('span');
+        right.className = 'cde-virtual-sheet__footer-right';
+        right.dataset.hfSlot = 'right';
+        right.textContent = headerFooter.footerRight ?? '';
 
-      const right = document.createElement('span');
-      right.className = 'cde-virtual-sheet__footer-right';
-      right.textContent = headerFooter.footerRight ?? '';
+        const pos = headerFooter.pageNumberPosition ?? 'footer-right';
+        if (pos.startsWith('footer-')) {
+          const pgText = formatPageNum(headerFooter.pageNumberFormat ?? 'page_x', i + 1, pageCount);
+          if (pos === 'footer-left') {
+            left.textContent = pgText;
+            left.dataset.hfStatic = 'page';
+          } else if (pos === 'footer-center') {
+            center.textContent = pgText;
+            center.dataset.hfStatic = 'page';
+          } else if (pos === 'footer-right') {
+            right.textContent = pgText;
+            right.dataset.hfStatic = 'page';
+          }
+        }
 
-      const pos = headerFooter.pageNumberPosition ?? 'footer-right';
-      if (pos.startsWith('footer-')) {
-        const pgText = formatPageNum(headerFooter.pageNumberFormat ?? 'page_x', i + 1, pageCount);
-        if (pos === 'footer-left') left.textContent = pgText;
-        else if (pos === 'footer-center') center.textContent = pgText;
-        else if (pos === 'footer-right') right.textContent = pgText;
+        footerEl.append(left, center, right);
+        hfOverlay.appendChild(footerEl);
+      } else if (headerFooter && !skipFirst && !headerFooter.showFooter) {
+        const hot = document.createElement('div');
+        hot.className = 'cde-hf-hotzone cde-hf-hotzone--footer';
+        hot.dataset.hfHotzone = 'footer';
+        hot.dataset.pageIndex = String(i);
+        hot.style.top = `${sheetTop + m.pageHeightPx - mg.bottom}px`;
+        hot.style.height = `${mg.bottom}px`;
+        hot.dataset.mleft = String(mg.left);
+        hot.dataset.mright = String(mg.right);
+        hot.dataset.pageWidth = String(m.pageWidthPx);
+        const label = document.createElement('span');
+        label.className = 'cde-hf-hotzone__label';
+        label.textContent = 'Doble clic para añadir pie de página';
+        hot.appendChild(label);
+        hfOverlay.appendChild(hot);
+      } else if (!headerFooter) {
+        // Número de página por defecto (fallback sin config de encabezado/pie)
+        const num = document.createElement('span');
+        num.className = 'cde-virtual-sheet__num';
+        // Posición absoluta respecto al overlay: esquina inferior derecha de la hoja
+        num.style.top = `${sheetTop + m.pageHeightPx - mg.bottom + Math.max(mg.bottom - 20, 4)}px`;
+        num.style.right = `${Math.floor((maxWidth - m.pageWidthPx) / 2) + 32}px`;
+        num.textContent = `Página ${i + 1}`;
+        hfOverlay.appendChild(num);
+      } else if (!skipFirst && headerFooter.pageNumberFormat && headerFooter.pageNumberFormat !== 'none') {
+        const num = document.createElement('span');
+        num.className = 'cde-virtual-sheet__num';
+        num.style.top = `${sheetTop + m.pageHeightPx - mg.bottom + Math.max(mg.bottom - 20, 4)}px`;
+        num.dataset.pageWidth = String(m.pageWidthPx);
+        num.textContent = formatPageNum(headerFooter.pageNumberFormat, i + 1, pageCount);
+        hfOverlay.appendChild(num);
       }
-
-      footerEl.append(left, center, right);
-      hfOverlay.appendChild(footerEl);
-    } else if (!headerFooter) {
-      // Número de página por defecto (fallback sin config de encabezado/pie)
-      const num = document.createElement('span');
-      num.className = 'cde-virtual-sheet__num';
-      // Posición absoluta respecto al overlay: esquina inferior derecha de la hoja
-      num.style.top = `${sheetTop + m.pageHeightPx - mg.bottom + Math.max(mg.bottom - 20, 4)}px`;
-      num.style.right = `${Math.floor((maxWidth - m.pageWidthPx) / 2) + 32}px`;
-      num.textContent = `Página ${i + 1}`;
-      hfOverlay.appendChild(num);
-    } else if (!skipFirst && headerFooter.pageNumberFormat && headerFooter.pageNumberFormat !== 'none') {
-      const num = document.createElement('span');
-      num.className = 'cde-virtual-sheet__num';
-      num.style.top = `${sheetTop + m.pageHeightPx - mg.bottom + Math.max(mg.bottom - 20, 4)}px`;
-      num.dataset.pageWidth = String(m.pageWidthPx);
-      num.textContent = formatPageNum(headerFooter.pageNumberFormat, i + 1, pageCount);
-      hfOverlay.appendChild(num);
     }
 
     sheetTop += m.pageHeightPx + gapAfter;
@@ -382,10 +562,12 @@ export function syncVirtualSheets(
   stageEl.style.width = `${maxWidth}px`;
   stageEl.style.setProperty('--ruler-half-width', `${maxWidth / 2}px`);
 
-  // ── Aplica posicionamiento horizontal a encabezados/pies ─────────────────
+  // ── Aplica posicionamiento horizontal a encabezados/pies/hotzones ────────
   // Ahora que conocemos maxWidth podemos calcular el offset de cada hoja.
+  // Los data-* se conservan para que una nueva sincronización (por ejemplo,
+  // tras redimensionar) pueda recolocar el mismo overlay sin recrearlo.
   hfOverlay.querySelectorAll<HTMLElement>(
-    '.cde-virtual-sheet__header, .cde-virtual-sheet__footer',
+    '.cde-virtual-sheet__header, .cde-virtual-sheet__footer, .cde-hf-hotzone',
   ).forEach((el) => {
     const pageWidth = Number(el.dataset.pageWidth ?? maxWidth);
     const mleft = Number(el.dataset.mleft ?? 0);
@@ -393,10 +575,6 @@ export function syncVirtualSheets(
     const sheetOffsetLeft = Math.floor((maxWidth - pageWidth) / 2);
     el.style.left = `${sheetOffsetLeft + mleft}px`;
     el.style.right = `${sheetOffsetLeft + mright}px`;
-    // Limpiamos data attrs usados solo para este cálculo
-    delete el.dataset.mleft;
-    delete el.dataset.mright;
-    delete el.dataset.pageWidth;
   });
 
   // Posiciona fallback .cde-virtual-sheet__num (right relativo a maxWidth)
@@ -408,4 +586,6 @@ export function syncVirtualSheets(
       delete el.dataset.pageWidth;
     }
   });
+
+  stageEl.dataset.virtualSheetsSignature = signature;
 }

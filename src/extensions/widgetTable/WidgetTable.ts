@@ -1,6 +1,6 @@
 import type { PageMetrics } from '../pageMetrics';
-import { mergeAttributes, Node } from '@tiptap/core';
-import type { EditorState } from '@tiptap/pm/state';
+import { mergeAttributes, Node, type Editor } from '@tiptap/core';
+import type { EditorState, Transaction } from '@tiptap/pm/state';
 import { NodeSelection } from '@tiptap/pm/state';
 import {
   applyTableStylePreset,
@@ -136,10 +136,16 @@ export function findActiveTableAttrs(editor: {
 export function hasActiveTable(editor: {
   state: EditorState;
   storage: Record<string, unknown>;
+  view?: { dom: HTMLElement };
 }): boolean {
   const storage = editor.storage.table as { activeWidget?: unknown } | undefined;
   if (storage?.activeWidget) return true;
-  if (typeof document !== 'undefined' && document.activeElement?.closest('.cde-wt, .cde-wt__cell')) {
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  if (
+    active instanceof Element &&
+    (!editor.view || editor.view.dom.contains(active)) &&
+    active.closest('.cde-wt, .cde-wt__cell')
+  ) {
     return true;
   }
   const sel = editor.state.selection;
@@ -205,6 +211,23 @@ function getSelectedCells(editor: { storage: Record<string, unknown> }): Array<{
   return [{ row: s?.row ?? 0, col: s?.col ?? 0 }];
 }
 
+function commitTableAttrs(
+  editor: Editor,
+  pos: number,
+  attrs: WidgetTableAttrs,
+  tr: Transaction,
+): void {
+  const storage = editor.storage.table as
+    | { activeWidget?: { buildAttrsSteps?: (tr: Transaction, attrs: WidgetTableAttrs) => void } }
+    | undefined;
+  const widget = storage?.activeWidget;
+  if (widget?.buildAttrsSteps) {
+    widget.buildAttrsSteps(tr, attrs);
+    return;
+  }
+  tr.setNodeMarkup(pos, undefined, attrs);
+}
+
 function clearWidgetSelection(editor: { storage: Record<string, unknown> }): void {
   const s = editor.storage.table as { activeWidget?: WidgetTableView | null } | undefined;
   s?.activeWidget?.clearCellSelection?.();
@@ -255,9 +278,9 @@ export const WidgetTable = Node.create({
         renderHTML: () => ({}),
       },
       wrap: {
-        default: 'left',
-        parseHTML: (el) => ((el.dataset.wrap || el.getAttribute('data-wrap')) as TableWrap) || 'left',
-        renderHTML: (attrs) => ({ 'data-wrap': attrs.wrap || 'left' }),
+        default: 'none',
+        parseHTML: (el) => ((el.dataset.wrap || el.getAttribute('data-wrap')) as TableWrap) || 'none',
+        renderHTML: (attrs) => ({ 'data-wrap': attrs.wrap || 'none' }),
       },
       marginRight: {
         default: 16,
@@ -416,7 +439,7 @@ export const WidgetTable = Node.create({
           rows = 3,
           cols = 3,
           withHeaderRow = true,
-          wrap = 'left',
+          wrap = 'none',
           styleId = null,
         } = {}) =>
         ({ commands, state, editor }) => {
@@ -441,19 +464,19 @@ export const WidgetTable = Node.create({
 
       setTableWrap:
         (wrap: TableWrap) =>
-        ({ state, dispatch, editor }) => {
+        ({ state, dispatch, editor, tr }) => {
           syncActiveWidget(editor);
           const found = findTable(state, editor);
           if (!found) return false;
           if (dispatch) {
             const next = cloneAttrs(found.attrs);
             next.wrap = wrap;
-            dispatch(state.tr.setNodeMarkup(found.pos, undefined, next));
+            commitTableAttrs(editor, found.pos, next, tr);
           }
           return true;
         },
 
-      addRowAfter: () => ({ state, dispatch, editor }) => {
+      addRowAfter: () => ({ state, dispatch, editor, tr }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
@@ -464,12 +487,12 @@ export const WidgetTable = Node.create({
           const at = Math.min(row + 1, next.cells.length);
           next.cells.splice(at, 0, Array.from({ length: cols }, () => emptyCell()));
           next.rowHeights.splice(at, 0, null);
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, refreshTableStyle(next)));
+          commitTableAttrs(editor, found.pos, refreshTableStyle(next), tr);
         }
         return true;
       },
 
-      addRowBefore: () => ({ state, dispatch, editor }) => {
+      addRowBefore: () => ({ state, dispatch, editor, tr }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
@@ -480,12 +503,12 @@ export const WidgetTable = Node.create({
           const at = Math.max(0, row);
           next.cells.splice(at, 0, Array.from({ length: cols }, () => emptyCell()));
           next.rowHeights.splice(at, 0, null);
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, refreshTableStyle(next)));
+          commitTableAttrs(editor, found.pos, refreshTableStyle(next), tr);
         }
         return true;
       },
 
-      addColumnAfter: () => ({ state, dispatch, editor }) => {
+      addColumnAfter: () => ({ state, dispatch, editor, tr }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
@@ -498,18 +521,17 @@ export const WidgetTable = Node.create({
             row.splice(rowAt, 0, emptyCell());
           });
           next.colWidths.splice(at, 0, newColumnWidth(next));
-          dispatch(
-            state.tr.setNodeMarkup(
-              found.pos,
-              undefined,
-              fitColWidthsToWidth(refreshTableStyle(next), usableWidth(editor, next)),
-            ),
+          commitTableAttrs(
+            editor,
+            found.pos,
+            fitColWidthsToWidth(refreshTableStyle(next), usableWidth(editor, next)),
+            tr,
           );
         }
         return true;
       },
 
-      addColumnBefore: () => ({ state, dispatch, editor }) => {
+      addColumnBefore: () => ({ state, dispatch, editor, tr }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
@@ -522,18 +544,17 @@ export const WidgetTable = Node.create({
             row.splice(rowAt, 0, emptyCell());
           });
           next.colWidths.splice(at, 0, newColumnWidth(next));
-          dispatch(
-            state.tr.setNodeMarkup(
-              found.pos,
-              undefined,
-              fitColWidthsToWidth(refreshTableStyle(next), usableWidth(editor, next)),
-            ),
+          commitTableAttrs(
+            editor,
+            found.pos,
+            fitColWidthsToWidth(refreshTableStyle(next), usableWidth(editor, next)),
+            tr,
           );
         }
         return true;
       },
 
-      deleteRow: () => ({ state, dispatch, editor }) => {
+      deleteRow: () => ({ state, dispatch, editor, tr }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found || found.attrs.cells.length <= 1) return false;
@@ -543,12 +564,12 @@ export const WidgetTable = Node.create({
           const at = Math.min(row, next.cells.length - 1);
           next.cells.splice(at, 1);
           next.rowHeights.splice(at, 1);
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, refreshTableStyle(next)));
+          commitTableAttrs(editor, found.pos, refreshTableStyle(next), tr);
         }
         return true;
       },
 
-      deleteColumn: () => ({ state, dispatch, editor }) => {
+      deleteColumn: () => ({ state, dispatch, editor, tr }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found || found.attrs.colWidths.length <= 1) return false;
@@ -560,23 +581,37 @@ export const WidgetTable = Node.create({
             if (at < row.length) row.splice(at, 1);
           });
           next.colWidths.splice(at, 1);
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, refreshTableStyle(next)));
+          commitTableAttrs(editor, found.pos, refreshTableStyle(next), tr);
         }
         return true;
       },
 
-      deleteTable: () => ({ state, dispatch, editor }) => {
+      deleteTable: () => ({ state, editor, tr }) => {
         const found = findTable(state, editor);
         if (!found) return false;
-        if (dispatch) {
-          const node = state.doc.nodeAt(found.pos);
-          if (!node) return false;
-          dispatch(state.tr.delete(found.pos, found.pos + node.nodeSize));
+        const node = state.doc.nodeAt(found.pos);
+        if (!node) return false;
+        const tableId = (found.attrs as WidgetTableAttrs).tableId;
+        const positions: number[] = [];
+        let pos = 0;
+        state.doc.forEach((child) => {
+          if (
+            child.type.name === 'table' &&
+            (pos === found.pos || (tableId && (child.attrs as WidgetTableAttrs).tableId === tableId))
+          ) {
+            positions.push(pos);
+          }
+          pos += child.nodeSize;
+        });
+        if (positions.length === 0) positions.push(found.pos);
+        for (const at of positions.reverse()) {
+          const target = state.doc.nodeAt(at);
+          if (target) tr.delete(at, at + target.nodeSize);
         }
         return true;
       },
 
-      mergeCells: () => ({ state, dispatch, editor }) => {
+      mergeCells: () => ({ state, dispatch, editor, tr }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
@@ -635,12 +670,12 @@ export const WidgetTable = Node.create({
           }
 
           clearWidgetSelection(editor);
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, next));
+          commitTableAttrs(editor, found.pos, next, tr);
         }
         return true;
       },
 
-      splitCell: (options?: { cols?: number; rows?: number }) => ({ state, dispatch, editor }: { state: EditorState; dispatch?: (tr: any) => void; editor: any }) => {
+      splitCell: (options?: { cols?: number; rows?: number }) => ({ state, dispatch, editor, tr }: { state: EditorState; dispatch?: (tr: any) => void; editor: Editor; tr: Transaction }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
@@ -833,12 +868,12 @@ export const WidgetTable = Node.create({
           const finalNext = currentTotalW > usable ? fitColWidthsToWidth(next, usable) : next;
 
           clearWidgetSelection(editor);
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, refreshTableStyle(finalNext)));
+          commitTableAttrs(editor, found.pos, refreshTableStyle(finalNext), tr);
         }
         return true;
       },
 
-      setCellDimensions: (dimensions: { width?: number | string | null; height?: number | string | null }) => ({ state, dispatch, editor }: { state: EditorState; dispatch?: (tr: any) => void; editor: any }) => {
+      setCellDimensions: (dimensions: { width?: number | string | null; height?: number | string | null }) => ({ state, dispatch, editor, tr }: { state: EditorState; dispatch?: (tr: any) => void; editor: Editor; tr: Transaction }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
@@ -851,12 +886,12 @@ export const WidgetTable = Node.create({
             if (dimensions.width !== undefined) cell.width = dimensions.width;
             if (dimensions.height !== undefined) cell.height = dimensions.height;
           });
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, next));
+          commitTableAttrs(editor, found.pos, next, tr);
         }
         return true;
       },
 
-      setCellBorder: (border: { style?: string | null; color?: string | null; width?: number | null }) => ({ state, dispatch, editor }: { state: EditorState; dispatch?: (tr: any) => void; editor: any }) => {
+      setCellBorder: (border: { style?: string | null; color?: string | null; width?: number | null }) => ({ state, dispatch, editor, tr }: { state: EditorState; dispatch?: (tr: any) => void; editor: Editor; tr: Transaction }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
@@ -871,12 +906,12 @@ export const WidgetTable = Node.create({
             if (border.color !== undefined) cell.borderColor = border.color;
             if (border.width !== undefined) cell.borderWidth = border.width;
           });
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, next));
+          commitTableAttrs(editor, found.pos, next, tr);
         }
         return true;
       },
 
-      setTableBorder: (border: { style?: string | null; color?: string | null; width?: number | null }) => ({ state, dispatch, editor }: { state: EditorState; dispatch?: (tr: any) => void; editor: any }) => {
+      setTableBorder: (border: { style?: string | null; color?: string | null; width?: number | null }) => ({ state, dispatch, editor, tr }: { state: EditorState; dispatch?: (tr: any) => void; editor: Editor; tr: Transaction }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
@@ -886,12 +921,12 @@ export const WidgetTable = Node.create({
           if (border.style !== undefined) next.borderStyle = border.style;
           if (border.color !== undefined) next.borderColor = border.color;
           if (border.width !== undefined) next.borderWidth = border.width;
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, next));
+          commitTableAttrs(editor, found.pos, next, tr);
         }
         return true;
       },
 
-      setTableBackground: (color: string | null) => ({ state, dispatch, editor }: { state: EditorState; dispatch?: (tr: any) => void; editor: any }) => {
+      setTableBackground: (color: string | null) => ({ state, dispatch, editor, tr }: { state: EditorState; dispatch?: (tr: any) => void; editor: Editor; tr: Transaction }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
@@ -899,12 +934,12 @@ export const WidgetTable = Node.create({
           const next = cloneAttrs(found.attrs);
           next.styleId = null;
           next.backgroundColor = color;
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, next));
+          commitTableAttrs(editor, found.pos, next, tr);
         }
         return true;
       },
 
-      setCellAttribute: (name, value) => ({ state, dispatch, editor }) => {
+      setCellAttribute: (name, value) => ({ state, dispatch, editor, tr }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
@@ -960,12 +995,12 @@ export const WidgetTable = Node.create({
               }
             }
           });
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, next));
+          commitTableAttrs(editor, found.pos, next, tr);
         }
         return true;
       },
 
-      setTableFontFamily: (fontFamily: string | null) => ({ state, dispatch, editor }) => {
+      setTableFontFamily: (fontFamily: string | null) => ({ state, dispatch, editor, tr }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
@@ -980,12 +1015,12 @@ export const WidgetTable = Node.create({
               }
             });
           });
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, next));
+          commitTableAttrs(editor, found.pos, next, tr);
         }
         return true;
       },
 
-      setTableFontSize: (fontSize: string | null) => ({ state, dispatch, editor }) => {
+      setTableFontSize: (fontSize: string | null) => ({ state, dispatch, editor, tr }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
@@ -1000,12 +1035,12 @@ export const WidgetTable = Node.create({
               }
             });
           });
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, next));
+          commitTableAttrs(editor, found.pos, next, tr);
         }
         return true;
       },
 
-      autoFitColumns: () => ({ state, dispatch, editor }) => {
+      autoFitColumns: () => ({ state, dispatch, editor, tr }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
@@ -1014,12 +1049,12 @@ export const WidgetTable = Node.create({
             found.attrs,
             usableWidth(editor, found.attrs),
           );
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, next));
+          commitTableAttrs(editor, found.pos, next, tr);
         }
         return true;
       },
 
-      distributeColumns: () => ({ state, dispatch, editor }) => {
+      distributeColumns: () => ({ state, dispatch, editor, tr }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
@@ -1028,53 +1063,53 @@ export const WidgetTable = Node.create({
             distributeColsEvenly(found.attrs),
             usableWidth(editor, found.attrs),
           );
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, next));
+          commitTableAttrs(editor, found.pos, next, tr);
         }
         return true;
       },
 
-      recalculateFormulas: () => ({ state, dispatch, editor }) => {
+      recalculateFormulas: () => ({ state, dispatch, editor, tr }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
         if (dispatch) {
           const next = evaluateTableFormulas(found.attrs);
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, next));
+          commitTableAttrs(editor, found.pos, next, tr);
         }
         return true;
       },
 
-      applyTableStyle: (styleId: string | null) => ({ state, dispatch, editor }) => {
+      applyTableStyle: (styleId: string | null) => ({ state, dispatch, editor, tr }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
         if (dispatch) {
           const next = applyTableStylePreset(found.attrs, styleId);
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, next));
+          commitTableAttrs(editor, found.pos, next, tr);
         }
         return true;
       },
 
-      toggleTableHeaderRow: () => ({ state, dispatch, editor }) => {
+      toggleTableHeaderRow: () => ({ state, dispatch, editor, tr }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
         if (dispatch) {
           const next = cloneAttrs(found.attrs);
           next.withHeaderRow = !next.withHeaderRow;
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, refreshTableStyle(next)));
+          commitTableAttrs(editor, found.pos, refreshTableStyle(next), tr);
         }
         return true;
       },
 
-      toggleTableBandedRows: () => ({ state, dispatch, editor }) => {
+      toggleTableBandedRows: () => ({ state, dispatch, editor, tr }) => {
         syncActiveWidget(editor);
         const found = findTable(state, editor);
         if (!found) return false;
         if (dispatch) {
           const next = cloneAttrs(found.attrs);
           next.banded = next.banded === false;
-          dispatch(state.tr.setNodeMarkup(found.pos, undefined, refreshTableStyle(next)));
+          commitTableAttrs(editor, found.pos, refreshTableStyle(next), tr);
         }
         return true;
       },

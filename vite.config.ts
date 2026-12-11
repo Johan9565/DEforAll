@@ -8,6 +8,8 @@ const rootDir = dirname(fileURLToPath(import.meta.url));
 export default defineConfig({
   server: {
     port: 5190,
+    host: true,
+    allowedHosts: ['.trycloudflare.com'],
   },
   preview: {
     port: 5190,

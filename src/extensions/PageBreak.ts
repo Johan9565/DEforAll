@@ -46,4 +46,10 @@ export const PageBreak = Node.create({
           commands.insertContent({ type: this.name }),
     };
   },
+
+  addKeyboardShortcuts() {
+    return {
+      'Mod-Enter': () => this.editor.commands.insertPageBreak(),
+    };
+  },
 });

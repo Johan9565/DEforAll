@@ -22,43 +22,10 @@ export {
 } from './EditorContextMenu';
 export { PrintPreview, type PrintPreviewOptions } from './Pagination';
 export { PageStore, createEmptyPage } from './store/PageStore';
-export { PageSheet, type PageSheetOptions } from './pages/PageSheet';
-export {
-  extractOverflowNodes,
-  fillUnderflowFromNext,
-  fillUnderflowFromContent,
-  refillPageFromNext,
-  isDocVisuallyEmpty,
-  canJoinPageBlocks,
-  mergeAdjacentContinuationTables,
-} from './pages/overflow';
-export {
-  splitTableOnOverflow,
-  splitTableAtLimitY,
-} from './pages/tableSplit';
-export {
-  captureCrossPageSelection,
-  deleteCrossPageContent,
-  deleteFromCrossPageSnapshot,
-  pageContentSize,
-  resolveDomPointToPagePos,
-  resolveHeldSnapshot,
-  snapshotCrossPageSelection,
-  textOffsetToPmPos,
-  type CrossPageSelection,
-  type CrossPageDeleteResult,
-  type HeldCrossPageSnapshot,
-  type PageLocalPos,
-} from './pages/crossPageDelete';
 
-/** @deprecated Continuous-flow pagination; prefer independent pages (default). */
 export { PagePagination, type PagePaginationOptions } from './extensions/PagePagination';
-export {
-  collectMeasuredUnits,
-  layoutVirtualPages,
-  syncVirtualSheets,
-} from './extensions/virtualPageLayout';
-export { measurePageMetrics, resolvePageMetrics, type PageMetrics } from './extensions/pageMetrics';
+export { syncVirtualSheets } from './extensions/virtualPageLayout';
+export { measurePageMetrics, resolvePageMetrics, resetPageMetricsCache, DEFAULT_PAGE_GAP_PX, type PageMetrics } from './extensions/pageMetrics';
 export { createDocumentExtensions } from './extensions';
 export {
   WidgetTable,

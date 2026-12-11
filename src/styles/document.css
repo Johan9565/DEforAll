@@ -219,13 +219,18 @@
 .cde-page-content h1,
 .cde-page-content h2,
 .cde-page-content h3,
+.cde-page-content h4,
 .cde-page-sheet__static h1,
 .cde-page-sheet__static h2,
 .cde-page-sheet__static h3,
+.cde-page-sheet__static h4,
 .cde-page-sheet .ProseMirror h1,
 .cde-page-sheet .ProseMirror h2,
-.cde-page-sheet .ProseMirror h3 {
-  @apply mt-[1em] mb-[0.5em] mx-0 leading-[1.25];
+.cde-page-sheet .ProseMirror h3,
+.cde-page-sheet .ProseMirror h4 {
+  /* Padding instead of collapsible top margins: page spacers must not change
+     the vertical rhythm when they are inserted or temporarily hidden. */
+  @apply mt-0 mb-0 mx-0 pt-[1em] pb-[0.5em] leading-[1.25];
 }
 
 .cde-page-content ul,
@@ -296,7 +301,8 @@
   max-width: 100% !important;
   height: fit-content;
   box-sizing: border-box !important;
-  margin: 1rem 0 !important;
+  /* No collapsible top margin: keeps page-spacer measurement stable. */
+  margin: 0 0 1rem 0 !important;
   clear: both !important;
   overflow: visible;
 }
@@ -306,14 +312,14 @@
   width: 100% !important;
   max-width: 100% !important;
   clear: both !important;
-  margin: 1rem 0 !important;
+  margin: 0 0 1rem 0 !important;
 }
 
 .cde-wt--wrap-left {
   display: inline-block !important;
   float: left !important;
   clear: left !important;
-  margin: 0.5rem 1.5rem 0.5rem 0 !important;
+  margin: 0 1.5rem 0.5rem 0 !important;
   max-width: calc(100% - 2rem) !important;
 }
 
@@ -321,7 +327,7 @@
   display: inline-block !important;
   float: right !important;
   clear: right !important;
-  margin: 0.5rem 0 0.5rem 1.5rem !important;
+  margin: 0 0 0.5rem 1.5rem !important;
   max-width: calc(100% - 2rem) !important;
 }
 
@@ -423,7 +429,7 @@
   margin-left: -4px;
   cursor: col-resize;
   pointer-events: auto;
-  z-index: 10;
+  z-index: 11;
 }
 
 .cde-wt__col-handle::after {
@@ -532,12 +538,13 @@
 
 .cde-wt__chrome {
   position: absolute;
-  top: 2px;
-  left: 2px;
+  top: 0;
+  left: -2.1rem;
   z-index: 30;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 0.25rem;
+  gap: 0.2rem;
   opacity: 0;
   transition: opacity 0.12s ease;
   pointer-events: none;
@@ -630,7 +637,7 @@
 .cde-page-content hr,
 .cde-page-sheet__static hr,
 .cde-page-sheet .ProseMirror hr {
-  @apply border-0 border-t border-solid border-gray-300 my-[1.25em];
+  @apply border-0 border-t border-solid border-gray-300 mt-0 mb-[1.25em];
 }
 
 .cde-page-content mark,
@@ -1242,10 +1249,14 @@
   -webkit-user-select: none !important;
   box-sizing: border-box !important;
   background: transparent !important;
-  clear: both !important;
   margin: 0 !important;
   padding: 0 !important;
   border: none !important;
+}
+
+/* Used while the pagination engine measures natural flow. Never visible. */
+.cde-page-break.is-measuring {
+  display: none !important;
 }
 
 .cde-page-break + * {
@@ -1384,3 +1395,492 @@
   border-top: 1px solid #cbd5e1;
 }
 
+/* Letterhead images inside the page header/footer (native config). */
+.cde-virtual-sheet__header.has-image,
+.cde-virtual-sheet__footer.has-image {
+  justify-content: space-between;
+}
+
+.cde-virtual-sheet__header-image,
+.cde-virtual-sheet__footer-image {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.has-image--left .cde-virtual-sheet__header-image,
+.has-image--left .cde-virtual-sheet__footer-image {
+  left: 0;
+}
+
+.has-image--center .cde-virtual-sheet__header-image,
+.has-image--center .cde-virtual-sheet__footer-image {
+  left: 50%;
+  transform: translate(-50%, -50%);
+}
+
+.has-image--right .cde-virtual-sheet__header-image,
+.has-image--right .cde-virtual-sheet__footer-image {
+  right: 0;
+}
+
+/* The municipal footer uses two stacked lines on the left. */
+.cde-virtual-sheet__footer-left,
+.cde-virtual-sheet__footer-center,
+.cde-virtual-sheet__footer-right {
+  white-space: pre-line;
+}
+
+/* ==========================================================================
+   In-place header/footer editing (Word-like)
+   ========================================================================== */
+
+/* Only interactive when DocumentEditor says the document is editable and the
+   header/footer is unlocked. Read-only/preview modes stay inert. */
+.cde-document-stage[data-hf-interactive='true'] .cde-virtual-sheet__header,
+.cde-document-stage[data-hf-interactive='true'] .cde-virtual-sheet__footer {
+  pointer-events: auto;
+  cursor: text;
+}
+
+.cde-document-stage[data-hf-locked='true'][data-hf-interactive='true'] .cde-virtual-sheet__header,
+.cde-document-stage[data-hf-locked='true'][data-hf-interactive='true'] .cde-virtual-sheet__footer {
+  cursor: not-allowed;
+}
+
+/* Margin hot-zones: double-click to create a hidden header/footer. */
+.cde-hf-hotzone {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.cde-document-stage[data-hf-interactive='true'] .cde-hf-hotzone {
+  pointer-events: auto;
+  cursor: text;
+}
+
+.cde-document-stage[data-hf-interactive='true'] .cde-hf-hotzone:hover {
+  opacity: 1;
+  background: rgba(37, 99, 235, 0.04);
+}
+
+.cde-hf-hotzone__label {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border: 1px solid #bfdbfe;
+  border-radius: 999px;
+  background: #ffffff;
+  color: #2563eb;
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  user-select: none;
+  box-shadow: 0 2px 8px -4px rgba(15, 23, 42, 0.25);
+}
+
+/* Active editing mode */
+.cde-document-stage[data-hf-editing] .cde-virtual-sheet__header,
+.cde-document-stage[data-hf-editing] .cde-virtual-sheet__footer {
+  pointer-events: auto;
+  cursor: text;
+}
+
+.cde-document-stage[data-hf-editing='header'] .cde-virtual-sheet__footer,
+.cde-document-stage[data-hf-editing='footer'] .cde-virtual-sheet__header {
+  pointer-events: none;
+}
+
+.cde-document-stage[data-hf-editing] .cde-virtual-sheet__header.is-hf-zone-editing:hover,
+.cde-document-stage[data-hf-editing] .cde-virtual-sheet__footer.is-hf-zone-editing:hover {
+  outline: 1px dashed rgba(37, 99, 235, 0.45);
+  outline-offset: 2px;
+  background: rgba(37, 99, 235, 0.035);
+}
+
+.cde-document-stage[data-hf-editing] .cde-virtual-sheet__header.is-hf-active-zone,
+.cde-document-stage[data-hf-editing] .cde-virtual-sheet__footer.is-hf-active-zone {
+  outline: 1.5px dashed #2563eb;
+  outline-offset: 2px;
+  background: rgba(37, 99, 235, 0.06);
+}
+
+/* Body dimming while the header/footer is being edited. */
+.cde-workspace.cde-hf-editing .cde-editor-layer {
+  opacity: 0.42;
+  filter: saturate(0.65);
+  transition: opacity 0.15s ease, filter 0.15s ease;
+}
+
+.cde-workspace.cde-hf-editing .cde-editor-mount .ProseMirror {
+  caret-color: transparent;
+}
+
+/* Editable slots */
+.cde-virtual-sheet__header [data-hf-slot],
+.cde-virtual-sheet__footer [data-hf-slot] {
+  min-height: 1.25em;
+  padding: 1px 4px;
+  border-radius: 3px;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.cde-virtual-sheet__header [data-hf-slot][contenteditable]:focus,
+.cde-virtual-sheet__footer [data-hf-slot][contenteditable]:focus {
+  background: rgba(37, 99, 235, 0.1);
+  box-shadow: inset 0 0 0 1px #2563eb;
+}
+
+.cde-virtual-sheet__header [data-hf-slot][data-hf-empty='true']:not(:focus)::before,
+.cde-virtual-sheet__footer [data-hf-slot][data-hf-empty='true']:not(:focus)::before {
+  content: attr(data-hf-placeholder);
+  color: #94a3b8;
+  font-style: italic;
+  font-weight: 400;
+  opacity: 0.9;
+}
+
+/* Generated page number is not editable. */
+.cde-virtual-sheet__header [data-hf-slot][data-hf-static='page'],
+.cde-virtual-sheet__footer [data-hf-slot][data-hf-static='page'] {
+  cursor: default;
+  user-select: none;
+}
+
+/* Contextual bar (below the ribbon, Word-like). */
+.cde-hf-banner {
+  position: sticky;
+  top: calc(var(--cde-toolbar-height, 0px) + var(--cde-hf-ruler-height, 0px));
+  z-index: 26;
+  display: none;
+  align-items: center;
+  gap: 0.6rem;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.42rem 0.85rem;
+  border-bottom: 1px solid #bfdbfe;
+  background: #eff6ff;
+  color: #1e3a8a;
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-size: 12px;
+  line-height: 1.2;
+  box-shadow: 0 6px 16px -14px rgba(15, 23, 42, 0.55);
+}
+
+.cde-hf-banner.is-visible {
+  display: flex;
+}
+
+.cde-hf-banner__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #1d4ed8;
+  flex: 0 0 auto;
+}
+
+.cde-hf-banner__copy {
+  display: flex;
+  align-items: baseline;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.cde-hf-banner__title {
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.cde-hf-banner__hint {
+  color: #475569;
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cde-hf-banner__actions {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+.cde-hf-banner__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.28rem 0.6rem;
+  border: 1px solid #bfdbfe;
+  border-radius: 0.375rem;
+  background: #ffffff;
+  color: #1e3a8a;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cde-hf-banner__btn:hover {
+  background: #dbeafe;
+}
+
+.cde-hf-banner__btn--primary {
+  border-color: #2563eb;
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.cde-hf-banner__btn--primary:hover {
+  background: #1d4ed8;
+}
+
+/* Transient feedback */
+.cde-hf-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 1.25rem;
+  z-index: 60;
+  max-width: min(92vw, 32rem);
+  padding: 0.55rem 0.9rem;
+  border-radius: 0.5rem;
+  background: #0f172a;
+  color: #f8fafc;
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  box-shadow: 0 16px 36px -16px rgba(15, 23, 42, 0.65);
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, 8px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.cde-hf-toast.is-visible {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+@media print {
+  .cde-hf-banner,
+  .cde-hf-toast,
+  .cde-hf-hotzone {
+    display: none !important;
+  }
+
+  .cde-workspace.cde-hf-editing .cde-editor-layer {
+    opacity: 1 !important;
+    filter: none !important;
+  }
+
+  .cde-document-stage[data-hf-editing] .cde-virtual-sheet__header,
+  .cde-document-stage[data-hf-editing] .cde-virtual-sheet__footer {
+    outline: none !important;
+    background: transparent !important;
+  }
+
+  .cde-virtual-sheet__header [data-hf-slot],
+  .cde-virtual-sheet__footer [data-hf-slot] {
+    padding: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+  }
+}
+
+
+/* ==========================================================================
+   Professional workspace polish (v2)
+   ========================================================================== */
+
+:root {
+  --cde-toolbar-height: 0px;
+  --cde-page-shadow: 0 1px 2px rgba(15, 23, 42, 0.08), 0 10px 28px -12px rgba(15, 23, 42, 0.22);
+}
+
+.cde-workspace {
+  background:
+    radial-gradient(circle at 50% 0, rgba(255, 255, 255, 0.75), transparent 42rem),
+    #e8ecf2;
+}
+
+.cde-document-stage {
+  margin: 1.25rem auto 3.5rem auto;
+}
+
+.cde-virtual-sheet {
+  border: 0;
+  border-radius: 3px;
+  box-shadow: 0 0 0 1px #dbe2ea, var(--cde-page-shadow);
+  transition: box-shadow 0.18s ease;
+}
+
+.cde-virtual-sheet.is-active {
+  box-shadow:
+    0 0 0 1px #bfdbfe,
+    0 0 0 2px rgba(37, 99, 235, 0.1),
+    0 1px 2px rgba(15, 23, 42, 0.08),
+    0 12px 30px -12px rgba(37, 99, 235, 0.28);
+}
+
+.cde-editor-mount .ProseMirror {
+  margin-left: auto;
+  margin-right: auto;
+  caret-color: #1d4ed8;
+}
+
+.cde-editor-mount .ProseMirror ::selection {
+  background: rgba(59, 130, 246, 0.26);
+}
+
+.cde-ruler-top-bar {
+  top: var(--cde-toolbar-height, 0px);
+  z-index: 24;
+  background: #f8fafc;
+  box-shadow: 0 1px 0 rgba(15, 23, 42, 0.06);
+}
+
+.cde-ruler--horizontal,
+.cde-ruler--vertical {
+  background: #f8fafc;
+}
+
+.cde-ruler-corner {
+  background: #eef2f7;
+}
+
+.cde-ruler-margin-zone {
+  background: #dbe3ec;
+  opacity: 0.85;
+}
+
+.cde-context-menu,
+.cde-ctx-menu {
+  font-family: 'Segoe UI', system-ui, sans-serif;
+}
+
+/* Image chrome never prints */
+@media print {
+  .cde-img-quick-bar,
+  .cde-img-handle,
+  .cde-img-badge,
+  .cde-img-menu,
+  .cde-img-filter-popover {
+    display: none !important;
+  }
+
+  .cde-cheat {
+    display: none !important;
+  }
+
+  .cde-workspace[data-pagination='off'] .cde-page-break-node {
+    break-before: page !important;
+    page-break-before: always !important;
+    height: 0 !important;
+  }
+
+  .cde-page-break-node::before {
+    display: none !important;
+  }
+
+  .cde-image-container,
+  .cde-wt {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}
+
+/* Compact viewports keep the ribbon usable without hiding tools */
+@media (max-width: 1100px) {
+  .cde-toolbar [role='tabpanel'] {
+    overflow: visible;
+    flex-wrap: wrap;
+  }
+
+  .cde-toolbar [role='tabpanel'] > div {
+    flex: 0 0 auto;
+  }
+}
+
+/* Continuous / web layout: no sheets, no page margins, no rulers */
+.cde-workspace[data-pagination='off'] .cde-ruler-top-bar,
+.cde-workspace[data-pagination='off'] .cde-ruler-v-wrapper,
+.cde-workspace[data-pagination='off'] .cde-virtual-sheets,
+.cde-workspace[data-pagination='off'] .cde-virtual-hf-overlay {
+  display: none !important;
+}
+
+.cde-workspace[data-pagination='off'] .cde-document-stage {
+  width: 100% !important;
+  max-width: 920px;
+  margin: 2rem auto 4rem;
+}
+
+.cde-workspace[data-pagination='off'] .cde-editor-layer,
+.cde-workspace[data-pagination='off'] .cde-editor-mount {
+  width: 100% !important;
+}
+
+.cde-workspace[data-pagination='off'] .cde-editor-mount .ProseMirror {
+  width: 100% !important;
+  max-width: 920px;
+  min-height: 0 !important;
+  padding: 3rem 4rem !important;
+  margin: 0 auto !important;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 4px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 16px 36px -22px rgba(15, 23, 42, 0.3);
+}
+
+@media (max-width: 720px) {
+  .cde-workspace[data-pagination='off'] .cde-editor-mount .ProseMirror {
+    padding: 1.5rem 1.25rem !important;
+  }
+}
+
+/* --- Mobile read-only preview (?view=1) --- */
+body.cde-preview-mode,
+body.cde-preview-mode .cde-workspace {
+  margin: 0;
+  padding: 0;
+  overflow-x: hidden;
+  background: #e8ecf2;
+}
+
+body.cde-preview-mode .cde-workspace {
+  min-height: 100vh;
+  display: block;
+}
+
+.cde-mobile-preview-shell {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  width: 100%;
+  padding-top: 14px;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.cde-mobile-preview-shell .cde-document-stage {
+  flex: 0 0 auto;
+  transform-origin: top center;
+}

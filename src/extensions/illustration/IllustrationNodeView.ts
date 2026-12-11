@@ -2,6 +2,7 @@ import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import type { Editor } from '@tiptap/core';
 import type { NodeView } from '@tiptap/pm/view';
 import { NodeSelection } from '@tiptap/pm/state';
+import { lucideSvg, Sliders, Trash2 } from '../../icons';
 
 /**
  * Generic NodeView for editable illustration nodes (charts, shapes, smartart).
@@ -43,6 +44,7 @@ export class IllustrationNodeView implements NodeView {
 
     this.dom = document.createElement('div');
     this.dom.className = 'cde-illus-node';
+    this.dom.contentEditable = 'false';
 
     this.box = document.createElement('div');
     this.box.className = 'cde-illus-box';
@@ -55,10 +57,12 @@ export class IllustrationNodeView implements NodeView {
 
     this.renderPreview();
 
-    // Click → select node
+    // Click → select node. Re-apply the selection on the next task because
+    // ProseMirror may turn a second click into a text selection, which hides
+    // the edit badge.
     this.box.addEventListener('click', (e) => {
       e.stopPropagation();
-      this.dispatchNodeSelection();
+      window.setTimeout(() => this.dispatchNodeSelection(), 0);
     });
 
     this.box.addEventListener('contextmenu', () => {
@@ -69,11 +73,26 @@ export class IllustrationNodeView implements NodeView {
     this.box.addEventListener('dblclick', (e) => {
       e.stopPropagation();
       e.preventDefault();
-      if (!this.editor.isEditable) return;
-      this.openEditor({ ...this.node.attrs }, (newAttrs) => {
-        this.updateAttrs(newAttrs);
-      });
+      this.openCurrentEditor();
     });
+  }
+
+  private openCurrentEditor(): void {
+    if (!this.editor.isEditable || this.editor.isDestroyed) return;
+    this.openEditor({ ...this.node.attrs }, (newAttrs) => {
+      this.updateAttrs(newAttrs);
+    });
+  }
+
+  public stopEvent(event: Event): boolean {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('.cde-illus-badge')) {
+      return true;
+    }
+    if (event.type === 'dblclick') {
+      return true;
+    }
+    return false;
   }
 
   private renderPreview(): void {
@@ -83,7 +102,7 @@ export class IllustrationNodeView implements NodeView {
 
     this.preview.innerHTML = this.renderSvg(attrs);
     this.preview.style.width = width + 'px';
-    this.preview.style.height = height + 'px';
+    this.preview.style.height = 'auto';
 
     const svg = this.preview.querySelector('svg');
     if (svg) {
@@ -119,7 +138,49 @@ export class IllustrationNodeView implements NodeView {
     this.removeBadge();
     this.badge = document.createElement('div');
     this.badge.className = 'cde-illus-badge';
-    this.badge.innerHTML = `<span>${this.label}</span><span class="cde-illus-badge-hint">Doble clic para editar</span>`;
+    this.badge.addEventListener('pointerdown', (e) => e.stopPropagation());
+    this.badge.addEventListener('mousedown', (e) => e.stopPropagation());
+
+    const labelEl = document.createElement('span');
+    labelEl.textContent = this.label;
+    this.badge.appendChild(labelEl);
+
+    if (this.editor.isEditable) {
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'cde-illus-badge-btn';
+      editBtn.title = `Editar ${this.label}`;
+      editBtn.setAttribute('aria-label', `Editar ${this.label}`);
+      editBtn.innerHTML = `${lucideSvg(Sliders, 12)}<span>Editar</span>`;
+      editBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        this.openCurrentEditor();
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'cde-illus-badge-btn cde-illus-badge-btn--danger';
+      delBtn.title = `Eliminar ${this.label}`;
+      delBtn.setAttribute('aria-label', `Eliminar ${this.label}`);
+      delBtn.innerHTML = lucideSvg(Trash2, 12);
+      delBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        const pos = this.getPos();
+        if (typeof pos === 'number' && !this.editor.isDestroyed) {
+          this.editor.commands.deleteRange({ from: pos, to: pos + this.node.nodeSize });
+        }
+      });
+
+      this.badge.append(editBtn, delBtn);
+    } else {
+      const hintEl = document.createElement('span');
+      hintEl.className = 'cde-illus-badge-hint';
+      hintEl.textContent = 'Solo lectura';
+      this.badge.appendChild(hintEl);
+    }
+
     this.box.appendChild(this.badge);
   }
 

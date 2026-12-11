@@ -1,3 +1,8 @@
+/**
+ * @internal
+ * Legacy overflow extraction from the independent-pages prototype. Not used by
+ * the current continuous pagination engine (`extensions/paginationEngine.ts`).
+ */
 import { Editor, type Extensions, type JSONContent } from '@tiptap/core';
 import type { Node as ProseNode } from '@tiptap/pm/model';
 import type { EditorView } from '@tiptap/pm/view';
